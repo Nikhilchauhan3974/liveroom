@@ -1,7 +1,9 @@
-Fix: all TypeScript build errors for Render deploy
+Fix server TypeScript errors: restore missing helpers and align signatures
 
-- Client: remove unused imports/vars in Navbar.tsx and DashboardPage.tsx
-- Server: add missing userCanParticipate helper, fix joinRoom status check,
-  remove duplicate functions, add createRoom/listByInterviewer/listByCandidate/
-  findByInviteCode/findByIdForAuth exports, fix requestStart null return,
-  pass user email in yjsSocket, fix validator date/email schemas
+- Restore generateInviteCode and timerState helpers removed in prior edit
+- Restore exported assertParticipant and getTimer
+- Make userEmail optional across service functions (AuthPrincipal has no email)
+- getMessages/addMessage: drop userEmail param, pass limit/before correctly
+- joinRoom: fix RoomStatus comparison ('completed' instead of 'active')
+- Add null checks before returning populated rooms
+- Validator: fix isNaN date check (use getTime) and invoke z.string().email()

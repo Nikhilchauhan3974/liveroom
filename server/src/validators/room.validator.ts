@@ -21,7 +21,7 @@ export const createRoomBody = z.object({
     .min(3, 'Title must be at least 3 characters')
     .max(120, 'Title must be at most 120 characters'),
   purpose: z.string('Purpose is required').min(2, 'Purpose must be at least 2 characters').max(80, 'Purpose must be at most 80 characters'),
-  scheduledAt: z.string().refine((val) => !isNaN(new Date(val)), 'Invalid ISO date'),
+  scheduledAt: z.string().refine((val) => !isNaN(new Date(val).getTime()), 'Invalid ISO date'),
   durationMinutes: z.coerce.number().int().min(1).max(480).optional().default(60),
   eligibility: z
     .object({
@@ -30,7 +30,7 @@ export const createRoomBody = z.object({
       screenShare: z.boolean().default(false),
     })
     .optional(),
-  allowedEmails: z.array(z.string().email).default([]).optional(),
+  allowedEmails: z.array(z.string().email()).default([]).optional(),
 });
 
 /** :roomId path param (used by most room routes). */
