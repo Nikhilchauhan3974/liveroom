@@ -27,7 +27,7 @@ export function authCookieOptions(secure: boolean): ResponseCookieLike {
   return {
     httpOnly: true, // browser JS can't read it → XSS can't steal the token
     secure, // over HTTPS only — true in production, false on localhost dev
-    sameSite: 'lax', // cross-site requests (CSRF) don't send the cookie
+    sameSite: secure ? 'none' : 'lax', // cross-site needs SameSite=None+Secure; localhost dev uses Lax
     maxAge: AUTH_COOKIE_MAX_AGE_MS,
     path: '/', // available on every page, not just /api
   };
@@ -37,7 +37,7 @@ export function authCookieOptions(secure: boolean): ResponseCookieLike {
 interface ResponseCookieLike {
   httpOnly: boolean;
   secure: boolean;
-  sameSite: 'lax';
+  sameSite: 'lax' | 'none';
   maxAge: number;
   path: string;
 }
