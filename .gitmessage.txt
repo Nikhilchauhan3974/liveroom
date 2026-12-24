@@ -1,9 +1,4 @@
-Fix server TypeScript errors: restore missing helpers and align signatures
+Add candidate email to room creation UI
 
-- Restore generateInviteCode and timerState helpers removed in prior edit
-- Restore exported assertParticipant and getTimer
-- Make userEmail optional across service functions (AuthPrincipal has no email)
-- getMessages/addMessage: drop userEmail param, pass limit/before correctly
-- joinRoom: fix RoomStatus comparison ('completed' instead of 'active')
-- Add null checks before returning populated rooms
-- Validator: fix isNaN date check (use getTime) and invoke z.string().email()
+- RoomsPage: optional Candidate email field for interviewers
+- api.ts: roomsApi.create(title, allowedEmails?) accepts optional email list

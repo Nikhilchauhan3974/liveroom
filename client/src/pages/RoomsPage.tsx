@@ -17,6 +17,7 @@ export default function RoomsPage() {
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [newTitle, setNewTitle] = useState('');
+  const [candidateEmail, setCandidateEmail] = useState('');
 
   useEffect(() => {
     loadRooms();
@@ -41,9 +42,10 @@ export default function RoomsPage() {
     setCreating(true);
     setError(null);
     try {
-      const data = await roomsApi.create(newTitle.trim());
+      const data = await roomsApi.create(newTitle.trim(), candidateEmail ? [candidateEmail] : []);
       setRooms([data.room, ...rooms]);
       setNewTitle('');
+      setCandidateEmail('');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to create room');
     } finally {
@@ -75,6 +77,16 @@ export default function RoomsPage() {
               className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm outline-none focus:ring-2 focus:border-emerald-400 focus:ring-emerald-400/30"
               aria-label="New room title"
             />
+            {user?.role === 'interviewer' && (
+              <input
+                type="email"
+                value={candidateEmail}
+                onChange={(e) => setCandidateEmail(e.target.value)}
+                placeholder="Candidate email (optional, for allowedEmails)"
+                className="ml-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm outline-none focus:ring-2 focus:border-emerald-400 focus:ring-emerald-400/30"
+                aria-label="Candidate email"
+              />
+            )}
             <PrimaryButton type="submit" loading={creating}>
               {creating ? 'Creating…' : 'Create Room'}
             </PrimaryButton>
@@ -107,7 +119,7 @@ export default function RoomsPage() {
           {rooms.map((room) => (
             <li
               key={room.id ?? room._id}
-              className="group rounded-xl border border-slate-800 bg-slate-900/50 p-4 transition hover:border-slate-700"
+              className="group rounded-xl border border-slate-800 bg-slate-900/50 p-4 transition:hover:border-slate-700"
             >
               <div className="flex items-start justify-between gap-4">
                 <div className="flex-1 min-w-0">

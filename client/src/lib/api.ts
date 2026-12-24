@@ -116,8 +116,8 @@ export const api = {
 };
 
 export const roomsApi = {
-  create: (title: string) =>
-    request<{ room: Room }>('/api/rooms', { method: 'POST', body: JSON.stringify({ title }) }),
+  create: (title: string, allowedEmails?: string[]) =>
+    request<{ room: Room }>('/api/rooms', { method: 'POST', body: JSON.stringify({ title, allowedEmails }) }),
   listMyRooms: () => request<{ rooms: Room[] }>('/api/rooms/me'),
   getByInviteCode: (inviteCode: string) =>
     request<{ room: RoomPublic }>(`/api/rooms/invite/${inviteCode}`),
