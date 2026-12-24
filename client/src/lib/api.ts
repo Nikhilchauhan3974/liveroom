@@ -69,7 +69,10 @@ export interface LoginPayload {
 
 // Rooms
 export interface Room {
+  /** Mongoose may serialize as 'id' or '_id' — use fallback to avoid undefined. */
   id: string;
+  /** Fallback field name from Mongoose document */
+  _id?: string;
   title: string;
   status: 'active' | 'completed' | 'archived';
   interviewer: AuthUser;

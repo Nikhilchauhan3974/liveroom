@@ -106,13 +106,13 @@ export default function RoomsPage() {
         <ul className="space-y-3" role="list">
           {rooms.map((room) => (
             <li
-              key={room.id}
+              key={room.id ?? room._id}
               className="group rounded-xl border border-slate-800 bg-slate-900/50 p-4 transition hover:border-slate-700"
             >
               <div className="flex items-start justify-between gap-4">
                 <div className="flex-1 min-w-0">
                   <Link
-                    to={user?.role === 'interviewer' ? `/room/${room.id}` : `/room/${room.id}`}
+                    to={user?.role === 'interviewer' ? `/room/${room.id ?? room._id}` : `/room/${room.id ?? room._id}`}
                     className="font-semibold text-slate-100 hover:text-emerald-400 truncate block"
                   >
                     {room.title}
@@ -140,7 +140,7 @@ export default function RoomsPage() {
                 {user?.role === 'interviewer' && (
                   <div className="flex items-center gap-2 shrink-0">
                     <Link
-                      to={`/room/${room.id}`}
+                      to={`/room/${room.id ?? room._id}`}
                       className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-sm font-medium text-slate-100 hover:bg-slate-700 transition"
                     >
                       Open

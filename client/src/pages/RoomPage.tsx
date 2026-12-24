@@ -25,20 +25,23 @@ export default function RoomPage() {
   const [error, setError] = useState<string | null>(null);
   const [isInterviewer, setIsInterviewer] = useState(false);
 
+  // Use fallback ID pattern: Mongoose may serialize as 'id' or '_id'
+  const effectiveRoomId = roomId || (room?.id ?? room?._id);
+
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!roomId) return;
+    if (!effectiveRoomId) return;
     loadRoom();
-  }, [roomId]);
+  }, [effectiveRoomId]);
 
   async function loadRoom() {
     setLoading(true);
     setError(null);
     try {
       const [roomData, messagesData] = await Promise.all([
-        roomsApi.get(roomId!),
-        roomsApi.getMessages(roomId!),
+        roomsApi.get(effectiveRoomId!),
+        roomsApi.getMessages(effectiveRoomId!),
       ]);
       setRoom(roomData.room);
       setMessages(messagesData.messages.reverse()); // oldest first
