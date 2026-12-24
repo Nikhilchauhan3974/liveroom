@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom';
 import HealthStatus from '../components/HealthStatus';
+import Navbar from '../components/Navbar';
 import { useAuth } from '../lib/auth';
 
 /**
@@ -12,8 +13,10 @@ export default function HomePage() {
   const { user, initializing } = useAuth();
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-3xl flex-col justify-center gap-8 px-6 py-10">
-      <header className="flex items-center justify-between">
+    <div className="mx-auto flex min-h-screen max-w-3xl flex-col gap-8 px-6 py-10">
+      <Navbar />
+
+      <header className="border-b border-slate-700 bg-slate-900/50 px-6 py-3">
         <h1 className="text-3xl font-bold tracking-tight">
           Live<span className="text-emerald-400">Room</span>
         </h1>
@@ -37,7 +40,7 @@ export default function HomePage() {
         </div>
       </header>
 
-      <main className="space-y-4">
+      <main className="flex-1 space-y-4">
         <h2 className="text-xl font-semibold text-slate-200">
           Real-time technical interviews, in the browser.
         </h2>
@@ -49,26 +52,26 @@ export default function HomePage() {
 
         <ul className="grid gap-3 sm:grid-cols-2">
           {[
-            ['Authentication & roles', 'done'],
-            ['Rooms & invite links', 3],
-            ['Live chat + presence', 3],
-            ['Collaborative editor (Yjs)', 4],
-            ['Timer, notes, reconnection', 5],
-            ['Tests, Docker, CI/CD', 6],
-          ].map(([label, phase]) => (
+            ['Authentication & roles', 'shipped'],
+            ['Rooms & invite links', 'shipped'],
+            ['Live chat + presence', 'shipped'],
+            ['Collaborative editor (Yjs)', 'in progress'],
+            ['Timer, notes, reconnection', 'in progress'],
+            ['Tests, Docker, CI/CD', 'pending'],
+          ].map(([label, status]) => (
             <li key={label as string} className="rounded-lg border border-slate-800 bg-slate-900/60 p-3 text-sm">
               <span className="text-slate-300">{label}</span>
-              {phase === 'done' ? (
+              {status === 'shipped' ? (
                 <span className="ml-2 text-xs text-emerald-400">✓ shipped</span>
               ) : (
-                <span className="ml-2 text-xs text-slate-500">— Phase {phase}</span>
+                <span className="ml-2 text-xs text-slate-500">— {status}</span>
               )}
             </li>
           ))}
         </ul>
       </main>
 
-      <footer className="text-xs text-slate-600">
+      <footer className="text-xs text-slate-600 border-t border-slate-800 pt-4">
         Express + Socket.IO + MongoDB · React + Vite + TypeScript
       </footer>
     </div>

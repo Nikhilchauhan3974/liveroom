@@ -17,7 +17,16 @@ function paramRoomId(req: Request): string {
 
 export async function createRoom(req: Request, res: Response, next: NextFunction) {
   try {
-    const room = await roomService.createRoom(req.user!.id, req.body.title);
+    const room = await roomService.createRoom(
+      req.user!.id,
+      req.body.title,
+      req.body.purpose,
+      req.body.scheduledAt,
+      req.body.durationMinutes,
+      req.body.eligibility,
+      req.body.allowedEmails,
+      req.body.inviteCode
+    );
     res.status(201).json({ room });
   } catch (err) {
     next(err);
@@ -70,7 +79,11 @@ export async function getRoom(req: Request, res: Response, next: NextFunction) {
 
 export async function updateStatus(req: Request, res: Response, next: NextFunction) {
   try {
-    const room = await roomService.updateStatus(paramRoomId(req), req.user!.id, req.body.status);
+    const room = await roomService.updateStatus(
+      paramRoomId(req),
+      req.user!.id,
+      req.body.status
+    );
     res.json({ room });
   } catch (err) {
     next(err);
@@ -100,8 +113,6 @@ export async function getMessages(req: Request, res: Response, next: NextFunctio
     const messages = await roomService.getMessages(
       paramRoomId(req),
       req.user!.id,
-      // validateQuery already coerced limit to a number; req.query is still
-      // typed as ParsedQs, so hop through unknown.
       req.query.limit as unknown as number,
       req.query.before as unknown as Date | undefined
     );
@@ -169,6 +180,15 @@ export async function getTimer(req: Request, res: Response, next: NextFunction) 
   try {
     const timer = await roomService.getTimer(paramRoomId(req), req.user!.id);
     res.json({ timer });
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function requestStart(req: Request, res: Response, next: NextFunction) {
+  try {
+    const room = await roomService.requestStart(paramRoomId(req), req.user!.id);
+    res.json({ room });
   } catch (err) {
     next(err);
   }

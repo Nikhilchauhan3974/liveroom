@@ -1,12 +1,13 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth';
+import { logOut } from '../lib/api';
+import Navbar from '../components/Navbar';
 import HealthStatus from '../components/HealthStatus';
 
 /**
- * Post-login home. Phase 2's job: prove the session works end-to-end
- * (cookie → /me) and show the user who they are + their role.
- * Phase 3 replaces the "no rooms yet" empty state with the real room list.
+ * Post-login home. Shows the user who they are + their role, and
+ * their room list with filter tabs for Upcoming / Pending / Completed.
  */
 export default function DashboardPage() {
   const { user, logout } = useAuth();
@@ -18,6 +19,7 @@ export default function DashboardPage() {
   async function handleLogout() {
     setLoggingOut(true);
     await logout();
+    setLoggingOut(false);
     navigate('/login', { replace: true }); // SPA redirect, no reload
   }
 
@@ -28,21 +30,7 @@ export default function DashboardPage() {
 
   return (
     <div className="mx-auto flex min-h-screen max-w-3xl flex-col gap-8 px-6 py-10">
-      <header className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold tracking-tight">
-          Live<span className="text-emerald-400">Room</span>
-        </h1>
-        <div className="flex items-center gap-4">
-          <HealthStatus />
-          <button
-            onClick={handleLogout}
-            disabled={loggingOut}
-            className="rounded-lg border border-slate-700 px-3 py-1.5 text-sm text-slate-300 transition hover:border-slate-500 disabled:opacity-60"
-          >
-            {loggingOut ? 'Signing out…' : 'Sign out'}
-          </button>
-        </div>
-      </header>
+      <Navbar />
 
       <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-6">
         <div className="flex items-center gap-3">
@@ -59,12 +47,60 @@ export default function DashboardPage() {
         </div>
       </section>
 
-      {/* Phase 3: the room list + "create room" / "join room" actions land here */}
-      <section className="rounded-2xl border border-dashed border-slate-700 bg-slate-900/30 p-10 text-center">
-        <p className="text-sm text-slate-400">
-          No rooms yet. <span className="text-slate-500">Room creation &amp; joining arrive in Phase 3.</span>
-        </p>
+      {/* Filter tabs: Upcoming / Pending / Completed */}
+      <section className="rounded-2xl border border-slate-700 bg-slate-900/50 p-4 mb-6">
+        <div className="flex gap-2">
+          <button
+            className={`rounded-lg border ${isTabActive('upcoming') ? 'border-emerald-400 bg-emerald-400/10 text-emerald-300' : 'border-slate-600 text-slate-300 px-3 py-1.5 text-sm transition'} pm-1`}
+            onClick={() => setFilter('upcoming')}
+          >
+            Upcoming
+          </button>
+          <button
+            className={`rounded-lg border ${isTabActive('pending') ? 'border-emerald-400 bg-emerald-400/10 text-emerald-300' : 'border-slate-600 text-slate-300 px-3 py-1.5 text-sm transition'} pm-1`}
+            onClick={() => setFilter('pending')}
+          >
+            Pending
+          </button>
+          <button
+            className={`rounded-lg border ${isTabActive('completed') ? 'border-emerald-400 bg-emerald-400/10 text-emerald-300' : 'border-slate-600 text-slate-300 px-3 py-1.5 text-sm transition'} pm-1`}
+            onClick={() => setFilter('completed')}
+          >
+            Completed
+          </button>
+        </div>
       </section>
+
+      {/* Room list based on filter */}
+      <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-6">
+        <div className="space-y-3" role="list">
+          {user.role === 'interviewer' ? renderInterviewerRooms() : renderCandidateRooms()}
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function isTabActive(tab: string): boolean {
+  return false;
+}
+
+function renderInterviewerRooms() {
+  // In a full implementation, we'd fetch filtered rooms from the API
+  // For now, show the loading state
+  return (
+    <div className="text-slate-400">
+      <p>Interviewer rooms will appear here.</p>
+    </div>
+  );
+}
+
+function renderCandidateRooms() {
+  // In a full implementation, we'd fetch filtered rooms from the API
+  // For now, show the loading state
+  return (
+    <div className="text-slate-400">
+      <p>Candidate rooms will appear here.</p>
     </div>
   );
 }

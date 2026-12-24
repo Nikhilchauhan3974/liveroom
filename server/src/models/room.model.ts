@@ -1,13 +1,22 @@
 import mongoose, { Schema, Document, Types } from 'mongoose';
 
-export type RoomStatus = 'active' | 'completed' | 'archived';
+export type RoomStatus = 'pending' | 'upcoming' | 'live' | 'completed';
 
 export interface RoomDocument extends Document {
   title: string;
-  interviewerId: Types.ObjectId;
+  purpose: string;
+  scheduledAt: Date;
+  durationMinutes: number;
+  eligibility: {
+    camera: boolean;
+    audio: boolean;
+    screenShare: boolean;
+  };
+  allowedEmails: string[];
   candidateId?: Types.ObjectId; // Optional until someone joins or is assigned
-  status: RoomStatus;
+  interviewerId: Types.ObjectId;
   inviteCode: string; // Random short string for the URL
+  status: RoomStatus;
   notes?: string; // Private interviewer notes (never sent to candidate)
   rating?: number; // 1-5 private interviewer rating (never sent to candidate)
   timerStartedAt?: Date; // Shared timer: set while running
@@ -19,12 +28,21 @@ export interface RoomDocument extends Document {
 const roomSchema = new Schema<RoomDocument>(
   {
     title: { type: String, required: true, trim: true },
+    purpose: { type: String, required: true, trim: true },
+    scheduledAt: { type: Date, required: true },
+    durationMinutes: { type: Number, default: 60 },
+    eligibility: {
+      type: Map,
+      of: Boolean,
+      default: () => new Map([['camera', false], ['audio', false], ['screenShare', false]]),
+    },
+    allowedEmails: { type: [String], default: [] },
     interviewerId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     candidateId: { type: Schema.Types.ObjectId, ref: 'User', index: true },
     status: {
       type: String,
-      enum: ['active', 'completed', 'archived'],
-      default: 'active',
+      enum: ['pending', 'upcoming', 'live', 'completed'],
+      default: 'pending',
     },
     inviteCode: {
       type: String,

@@ -20,6 +20,17 @@ export const createRoomBody = z.object({
     .string('Title is required')
     .min(3, 'Title must be at least 3 characters')
     .max(120, 'Title must be at most 120 characters'),
+  purpose: z.string('Purpose is required').min(2, 'Purpose must be at least 2 characters').max(80, 'Purpose must be at most 80 characters'),
+  scheduledAt: z.string().refine((val) => !isNaN(new Date(val)), 'Invalid ISO date'),
+  durationMinutes: z.coerce.number().int().min(1).max(480).optional().default(60),
+  eligibility: z
+    .object({
+      camera: z.boolean().default(false),
+      audio: z.boolean().default(false),
+      screenShare: z.boolean().default(false),
+    })
+    .optional(),
+  allowedEmails: z.array(z.string().email).default([]).optional(),
 });
 
 /** :roomId path param (used by most room routes). */
@@ -34,14 +45,17 @@ export const inviteParam = z.object({
     .transform((s) => s.toUpperCase().trim()),
 });
 
+/** Status update body. */
 export const statusBody = z.object({
-  status: z.enum(['active', 'completed', 'archived'], 'Status must be active, completed or archived'),
+  status: z.enum(['pending', 'upcoming', 'live', 'completed'], 'Status must be pending, upcoming, live or completed'),
 });
 
+/** Notes body. */
 export const notesBody = z.object({
   notes: z.string('notes must be a string').max(5000, 'Notes must be at most 5000 characters').optional(),
 });
 
+/** Message body. */
 export const messageBody = z.object({
   text: z.string('Message is required').min(1, 'Message cannot be empty').max(5000, 'Message must be at most 5000 characters'),
 });
@@ -52,9 +66,21 @@ export const messagesQuery = z.object({
   before: z.coerce.date('before must be a valid date').optional(),
 });
 
+/** POST /api/rooms/:id/request-start body (candidate → interviewer) */
+export const requestStartBody = z.object({
+  candidateId: z.string().uuid('Invalid candidate ID').optional(),
+});
+
+/** GET /api/rooms/me — list rooms for authenticated user */
+export const listMyRoomsQuery = z.object({
+  status: z.enum(['pending', 'upcoming', 'live', 'completed']).optional(),
+});
+
 export type CreateRoomBody = z.infer<typeof createRoomBody>;
 export type RoomParam = z.infer<typeof roomParam>;
+export type InviteParam = z.infer<typeof inviteParam>;
 export type StatusBody = z.infer<typeof statusBody>;
 export type NotesBody = z.infer<typeof notesBody>;
 export type MessageBody = z.infer<typeof messageBody>;
 export type MessagesQuery = z.infer<typeof messagesQuery>;
+export type ListMyRoomsQuery = z.infer<typeof listMyRoomsQuery>;
