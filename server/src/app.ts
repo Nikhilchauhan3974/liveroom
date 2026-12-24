@@ -21,6 +21,7 @@ import { initYjsSocket } from './socket/yjsSocket';
 
 export function createApp(): { app: Express; server: http.Server; io: Server } {
   const app = express();
+  app.set('trust proxy', 1);
   const server = http.createServer(app);
   const io = new Server(server, {
     cors: { origin: env.CORS_ORIGIN, credentials: true },

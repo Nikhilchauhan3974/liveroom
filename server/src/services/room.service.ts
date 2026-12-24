@@ -112,17 +112,42 @@ export async function getNotes(roomId: string, userId: string): Promise<string> 
 
 /**
  * Central participation check — used by chat endpoints and socket events.
- * Works on both raw and populated room docs: when `candidateId` holds a
- * populated user we test its `_id`, otherwise we compare the ObjectId.
+ * Works on both raw and populated room docs.
+ * Checks interviewerId, candidateId, then denies with debug log.
  */
 export function assertParticipant(room: RoomDocument, userId: string): void {
-  const asObj = room as unknown as Record<string, any>;
-  const cand: string | undefined = asObj.candidateId
-    ? String(asObj.candidateId._id ?? asObj.candidateId)
-    : undefined;
-  if (userIdsMatch(String(asObj.interviewerId), userId) || (cand !== undefined && userIdsMatch(cand, userId))) {
+  // 1. Check if the user is the room creator (interviewer)
+  const interviewerId = String(room.interviewerId);
+  if (userIdsMatch(interviewerId, userId)) {
+    console.debug('assertParticipant: owner check passed for room', room._id);
     return;
   }
+
+  // 2. Check candidateId
+  const asObj = room as unknown as Record<string, any>;
+  const cand = asObj.candidateId ? String(asObj.candidateId._id ?? asObj.candidateId) : undefined;
+  if (cand !== undefined && userIdsMatch(cand, userId)) {
+    console.debug('assertParticipant: candidate check passed for room', room._id);
+    return;
+  }
+
+  // 3. String-level fallback match
+  if (userIdsMatch(interviewerId, userId)) {
+    console.debug('assertParticipant: interviewer string match passed for room', room._id);
+    return;
+  }
+  if (cand !== undefined && userIdsMatch(cand, userId)) {
+    console.debug('assertParticipant: candidate string match passed for room', room._id);
+    return;
+  }
+
+  // 4. Denied — log warning with key fields (no secrets) for debugging
+  console.debug(
+    'assertParticipant: DENIED — room.id=%s interviewerId=%s userId=%s',
+    room._id,
+    interviewerId,
+    userId
+  );
   throw AppError.forbidden('You are not a participant in this room');
 }
 
