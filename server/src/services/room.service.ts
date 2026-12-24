@@ -127,7 +127,31 @@ export function assertParticipant(room: RoomDocument, userId: string): void {
 }
 
 function userIdsMatch(a: string, b: string): boolean {
-  return a === b || new Types.ObjectId(a).equals(new Types.ObjectId(b));
+  // Safely extract string ID, handling: string, ObjectId instance, populated { _id }, null/undefined
+  const safeString = (val: unknown): string => {
+    if (typeof val === 'string') return val;
+    if (val && typeof val === 'object' && '_id' in val && val._id != null) {
+      // Populated Mongoose doc or ObjectId instance — String() gives hex string or "object Object"
+      const id = String((val as { _id: unknown })._id);
+      // If it's "object Object" we fall through to the hex string check below
+      if (/^[0-9a-fA-F]{24}$/.test(id)) return id;
+    }
+    return String(val ?? '');
+  };
+
+  const astr = safeString(a);
+  const bstr = safeString(b);
+  // Compare as strings first (handles case where one is already a hex string)
+  if (astr === bstr) return true;
+  // Try ObjectId comparison only if both look like 24-char hex strings
+  if (/^[0-9a-fA-F]{24}$/.test(astr) && /^[0-9a-fA-F]{24}$/.test(bstr)) {
+    try {
+      return new Types.ObjectId(astr).equals(new Types.ObjectId(bstr));
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export async function addMessage(roomId: string, senderId: string, text: string) {

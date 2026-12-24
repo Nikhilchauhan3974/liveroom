@@ -39,7 +39,7 @@ export function validateQuery(schema: z.ZodType) {
   return (req: Request, _res: Response, next: NextFunction) => {
     const result = schema.safeParse(req.query);
     if (!result.success) return next(result.error);
-    req.query = result.data as typeof req.query;
+    Object.assign(req.query, result.data as typeof req.query);
     next();
   };
 }
