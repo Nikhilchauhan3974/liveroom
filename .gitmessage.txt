@@ -1,1 +1,7 @@
-Fix 403  
+Fix: all TypeScript build errors for Render deploy
+
+- Client: remove unused imports/vars in Navbar.tsx and DashboardPage.tsx
+- Server: add missing userCanParticipate helper, fix joinRoom status check,
+  remove duplicate functions, add createRoom/listByInterviewer/listByCandidate/
+  findByInviteCode/findByIdForAuth exports, fix requestStart null return,
+  pass user email in yjsSocket, fix validator date/email schemas

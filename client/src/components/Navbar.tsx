@@ -1,17 +1,13 @@
 import { useState } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth';
-import { logOut } from '../lib/api';
 
 export default function Navbar() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
-  const location = useLocation();
   const [loggingOut, setLoggingOut] = useState(false);
-  const isAtRoot = location.pathname === '/login' || location.pathname === '/';
 
   if (!user) {
-    // Show unauthenticated navbar (login/signup calls to action)
     return (
       <nav className="border-b border-slate-700 bg-slate-900/50 px-6 py-3 flex items-center justify-between max-w-7xl mx-auto">
         <div className="flex items-center gap-3">
@@ -41,7 +37,6 @@ export default function Navbar() {
     );
   }
 
-  // Authenticated user navbar
   return (
     <nav className="border-b border-slate-700 bg-slate-900/50 px-6 py-3 flex items-center justify-between max-w-7xl mx-auto">
       <div className="flex items-center gap-3">

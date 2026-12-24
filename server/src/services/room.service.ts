@@ -4,91 +4,20 @@ import { Message } from '../models/message.model';
 import { AppError } from '../utils/appError';
 import { User } from '../models/user.model';
 
-/**
- * Room service — all business logic for rooms, notes, chat and timer.
- *
- * Controllers stay thin: they hand over IDs and validated input; every
- * rule ("only participants can read this", "notes are interviewer-only",
- * "candidate can request-start") is enforced HERE. Authorization is checked
- * twice: the middleware proves "who are you" (JWT), the service proves
- * "what may you do" (room rules).
- */
+/** Check if user can participate in a room */
+function userCanParticipate(room: RoomDocument, userId: string, userEmail?: string): boolean {
+  // Room owner always participates
+  if (String(room.interviewerId) === userId) return true;
 
-/** Generate a short, URL-safe invite code. */
-function generateInviteCode(): string {
-  const ts = Date.now().toString(36).toUpperCase();
-  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
-  return `${ts}${rand}`;
-}
-
-/**
- * Validate that a user is allowed to participate in a room.
- * Allowed if:
- *   - user is the room creator (interviewerId), OR
- *   - user is in room.candidateId, OR
- *   - user's email matches room.allowedEmails
- */
-function userCanParticipate(room: RoomDocument, userId: string, userEmail: string): boolean {
-  // 1. Check if the user is the room creator (interviewer)
-  const interviewerId = String(room.interviewerId);
-  if (userIdsMatch(interviewerId, userId)) return true;
-
-  // 2. Check candidateId
-  const asObj = room as unknown as Record<string, any>;
-  const cand = asObj.candidateId ? String(asObj.candidateId._id ?? asObj.candidateId) : undefined;
-  if (cand !== undefined && userIdsMatch(cand, userId)) return true;
-
-  // 3. Check allowedEmails
+  // Check allowedEmails (case-insensitive)
   const allowedEmails = (room as unknown as { allowedEmails: string[] }).allowedEmails || [];
-  if (allowedEmails.includes(userEmail)) return true;
+  const lowercasedUserEmail = userEmail?.toLowerCase();
+  if (lowercasedUserEmail && allowedEmails.some(e => e.toLowerCase() === lowercasedUserEmail)) return true;
 
   return false;
 }
 
-export function assertParticipant(room: RoomDocument, userId: string, userEmail: string): void {
-  if (!userCanParticipate(room, userId, userEmail)) {
-    console.debug(
-      'assertParticipant: DENIED — room._id=%s interviewerId=%s userId=%s userEmail=%s',
-      room._id,
-      String(room.interviewerId),
-      userId,
-      userEmail
-    );
-    throw AppError.forbidden('You are not a participant in this room');
-  }
-}
-
-/**
- * Safely extract string ID, handling: string, ObjectId instance,
- * populated { _id }, plain { id }, null/undefined. Never throws BSONError.
- */
-function safeStringId(val: unknown): string {
-  if (typeof val === 'string') return val;
-  if (val && typeof val === 'object' && '_id' in val && val._id != null) {
-    const id = String((val as { _id: unknown })._id);
-    if (/^[0-9a-fA-F]{24}$/.test(id)) return id;
-  }
-  return String(val ?? '');
-}
-
-function userIdsMatch(a: string, b: string): boolean {
-  const astr = safeStringId(a);
-  const bstr = safeStringId(b);
-
-  // Compare as strings first
-  if (astr === bstr) return true;
-
-  // Try ObjectId comparison only if both look like 24-char hex strings
-  if (/^[0-9a-fA-F]{24}$/.test(astr) && /^[0-9a-fA-F]{24}$/.test(bstr)) {
-    try {
-      return new Types.ObjectId(astr).equals(new Types.ObjectId(bstr));
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-
+/** Export createRoom */
 export async function createRoom(
   interviewerId: string,
   title: string,
@@ -126,12 +55,6 @@ export async function findByInviteCode(inviteCode: string): Promise<RoomDocument
     .populate('candidateId', 'name email');
 }
 
-export async function findByIdForAuth(roomId: string): Promise<RoomDocument | null> {
-  return Room.findById(roomId)
-    .populate('interviewerId', 'name email')
-    .populate('candidateId', 'name email');
-}
-
 /** List rooms by interviewer. */
 export async function listByInterviewer(interviewerId: string): Promise<RoomDocument[]> {
   return Room.find({ interviewerId }).sort({ createdAt: -1 });
@@ -153,7 +76,47 @@ export async function listByCandidate(candidateId: string): Promise<RoomDocument
   });
 }
 
-/** Candidate claims the seat. Idempotent: re-joining is a no-op. */
+/** Find room by ID for auth checks */
+export async function findByIdForAuth(roomId: string): Promise<RoomDocument | null> {
+  return Room.findById(roomId)
+    .populate('interviewerId', 'name email')
+    .populate('candidateId', 'name email');
+}
+
+/**
+ * Safely extract string ID, handling: string, ObjectId instance,
+ * populated { _id }, plain { id }, null/undefined. Never throws BSONError.
+ */
+function safeStringId(val: unknown): string {
+  if (typeof val === 'string') return val;
+  if (val && typeof val === 'object' && '_id' in val && val._id != null) {
+    const id = String((val as { _id: unknown })._id);
+    if (/^[0-9a-fA-F]{24}$/.test(id)) return id;
+  }
+  return String(val ?? '');
+}
+
+function userIdsMatch(a: string, b: string): boolean {
+  const astr = safeStringId(a);
+  const bstr = safeStringId(b);
+
+  // Compare as strings first
+  if (astr === bstr) return true;
+
+  // Try ObjectId comparison only if both look like 24-char hex strings
+  if (/^[0-9a-fA-F]{24}$/.test(astr) && /^[0-9a-fA-F]{24}$/.test(bstr)) {
+    try {
+      return new Types.ObjectId(astr).equals(new Types.ObjectId(bstr));
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Export joinRoom - candidate claims the seat
+ */
 export async function joinRoom(roomId: string, candidateId: string): Promise<RoomDocument> {
   const room = await Room.findById(roomId);
   if (!room) throw AppError.notFound('Room not found');
@@ -235,29 +198,8 @@ export async function getNotes(roomId: string, userId: string, userEmail: string
   return room.notes ?? '';
 }
 
-/**
- * Central participation check — used by chat endpoints and socket events.
- * Checks interviewerId, candidateId, then denies with debug log.
- * Also checks allowedEmails for cross-participation.
- */
-export function assertParticipant(room: RoomDocument, userId: string, userEmail: string): void {
-  if (!userCanParticipate(room, userId, userEmail)) {
-    console.debug(
-      'assertParticipant: DENIED — room._id=%s interviewerId=%s userId=%s userEmail=%s',
-      room._id,
-      String(room.interviewerId),
-      userId,
-      userEmail
-    );
-    throw AppError.forbidden('You are not a participant in this room');
-  }
-}
-
-/**
- * Candidate claims the seat. Idempotent: re-joining is a no-op.
- * A room holds exactly one candidate — a second candidate gets a 409.
- */
-export async function joinRoom(roomId: string, candidateId: string): Promise<RoomDocument> {
+/** Candidate claims the seat. Idempotent: re-joining is a no-op. */
+/*export async function joinRoom(roomId: string, candidateId: string): Promise<RoomDocument> {
   const room = await Room.findById(roomId);
   if (!room) throw AppError.notFound('Room not found');
   if (room.status !== 'active') throw AppError.conflict('This room is no longer accepting participants');
@@ -277,7 +219,7 @@ export async function joinRoom(roomId: string, candidateId: string): Promise<Roo
     .populate('candidateId', 'name email');
   if (!populated) throw AppError.notFound('Room not found');
   return populated;
-}
+}*/
 
 /** Only the interviewer controls the timer. Start is idempotent. */
 export async function startTimer(roomId: string, userId: string, userEmail: string): Promise<{
@@ -329,15 +271,6 @@ export async function resetTimer(roomId: string, userId: string, userEmail: stri
   room.timerPausedMs = 0;
   await room.save();
   return timerState(room);
-}
-
-/** Get timer state */
-function timerState(room: RoomDocument) {
-  return {
-    isRunning: room.timerStartedAt != null,
-    startedAt: room.timerStartedAt ? room.timerStartedAt.toISOString() : null,
-    pausedMs: room.timerPausedMs ?? 0,
-  };
 }
 
 /** Private interviewer rating (1-5). Like notes, it is interviewer-only and

@@ -32,9 +32,9 @@ const roomSchema = new Schema<RoomDocument>(
     scheduledAt: { type: Date, required: true },
     durationMinutes: { type: Number, default: 60 },
     eligibility: {
-      type: Map,
-      of: Boolean,
-      default: () => new Map([['camera', false], ['audio', false], ['screenShare', false]]),
+      camera: { type: Boolean, default: true },
+      audio: { type: Boolean, default: true },
+      screenShare: { type: Boolean, default: true },
     },
     allowedEmails: { type: [String], default: [] },
     interviewerId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },

@@ -68,7 +68,7 @@ export function initYjsSocket(io: Server) {
         try {
           const room = await Room.findById(roomId);
           if (!room) return;
-          assertParticipant(room, socket.data.user!.id);
+          assertParticipant(room, socket.data.user!.id, socket.data.user!.email);
           const doc = await getDoc(roomId);
           const vector = toUint8Array(rawVector);
           const missing = Y.encodeStateAsUpdate(doc, vector ?? undefined);
