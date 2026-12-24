@@ -1,0 +1,40 @@
+@import "tailwindcss";
+
+/* Tailwind v4: the single import above is the whole setup.
+   Design tokens (colors, fonts, spacing) live in @theme blocks here
+   or in the Tailwind config file in later phases. */
+
+:root {
+  color-scheme: dark;
+}
+
+body {
+  @apply bg-slate-950 text-slate-100 antialiased;
+}
+
+/* y-monaco remote-cursor / remote-selection decorations.
+   MonacoBinding adds TWO classes per peer: a base one
+   (yRemoteSelection / yRemoteSelectionHead) and a per-client
+   suffix (-<clientID>). We style the base classes; the suffix is
+   there for per-client theming if you ever add it.
+
+   The head marker lands on beforeContentClassName OR
+   afterContentClassName (y-monaco picks by selection direction),
+   so we paint both ::before and ::after to guarantee a caret shows. */
+.yRemoteSelection {
+  background: rgba(148, 163, 184, 0.18);
+}
+.yRemoteSelectionHead::before,
+.yRemoteSelectionHead::after {
+  content: '';
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  background: #f59e0b;
+  animation: y-cursor-blink 1.2s steps(2) infinite;
+}
+@keyframes y-cursor-blink {
+  0% { opacity: 1; }
+  50% { opacity: 0.25; }
+  100% { opacity: 1; }
+}
