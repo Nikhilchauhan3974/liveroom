@@ -1,4 +1,5 @@
 import { io, type Socket } from 'socket.io-client';
+import { VITE_API_URL } from './apiConfig';
 
 /**
  * The ONE Socket.IO connection per browser tab.
@@ -18,13 +19,16 @@ let socket: Socket | null = null;
 
 export function getSocket(): Socket {
   if (!socket) {
-    socket = io({
-      withCredentials: true,
-      transports: ['websocket', 'polling'], // prefer WS, fall back to polling
-      reconnection: true,
-      reconnectionDelay: 1_000,
-      reconnectionDelayMax: 5_000,
-    });
+    socket = io(
+      VITE_API_URL || undefined,
+      {
+        withCredentials: true,
+        transports: ['websocket', 'polling'], // prefer WS, fall back to polling
+        reconnection: true,
+        reconnectionDelay: 1_000,
+        reconnectionDelayMax: 5_000,
+      },
+    );
   }
   return socket;
 }

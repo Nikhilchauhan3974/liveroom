@@ -5,6 +5,8 @@
  * "include" is required in both, and harmless when same-origin.
  */
 
+import { apiBase } from './apiConfig';
+
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
@@ -23,7 +25,7 @@ export interface AuthUser {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(apiBase(path), {
     credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
     ...init,
