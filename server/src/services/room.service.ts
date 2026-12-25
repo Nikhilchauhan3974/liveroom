@@ -1,6 +1,6 @@
 import { Types } from 'mongoose';
 import { Room, type RoomDocument, type RoomStatus, type TimerDocument } from '../models/room.model';
-import { Message } from '../models/message.model';
+import { MessageModel } from '../models/message.model';
 import { User } from '../models/user.model';
 import { AppError } from '../utils/appError';
 import { getSocketBus } from '../socketBus';
@@ -12,8 +12,7 @@ function generateInviteCode(): string {
   return `${ts}${rand}`;
 }
 
-/**
- * Timer state helper. New documents use the nested `timer` subdocument;
+/** Timer state helper. New documents use the nested `timer` subdocument;
  * pre-existing production documents still carry the flat
  * `timerStartedAt`/`timerPausedMs` fields — migrated on first write.
  */
@@ -34,7 +33,7 @@ function timerState(room: RoomDocument): { isRunning: boolean; startedAt: string
 }
 
 function normalizeTimer(room: RoomDocument): TimerDocument {
-  const t = room.timer as TimerDocument;
+  const t: TimerDocument | undefined = room.timer as TimerDocument;
   if (t && t.isRunning !== undefined) {
     return {
       isRunning: t.isRunning,
@@ -49,8 +48,7 @@ function normalizeTimer(room: RoomDocument): TimerDocument {
   };
 }
 
-/**
- * Safely extract string ID, handling: string, ObjectId instance,
+/** Safely extract string ID, handling: string, ObjectId instance,
  * populated { _id }, plain { id }, null/undefined. Never throws BSONError.
  */
 function safeStringId(val: unknown): string {
@@ -79,13 +77,7 @@ function userIdsMatch(a: string, b: string): boolean {
   return false;
 }
 
-/**
- * Check if user can participate in a room:
- *   - the owner (interviewer)
- *   - anyone in `participants`
- *   - the assigned candidate seat
- *   - anyone whose email is in `allowedEmails` (case-insensitive)
- */
+/** Check if user can participate in a room: */
 function userCanParticipate(room: RoomDocument, userId: string, userEmail?: string): boolean {
   if (userIdsMatch(String(room.interviewerId), userId)) return true;
 
@@ -144,7 +136,7 @@ export async function createRoom(
           screenShare: eligibility.screenShare ?? true,
         }
       : { camera: true, audio: true, screenShare: true },
-    allowedEmails: (allowedEmails ?? []).map((e) => e.toLowerCase()),
+    allowedEmails: (allowedEmails ?? []).map((e: string) => e.toLowerCase()),
     participants: [uid],
     startRequestedByCandidate: false,
     language: 'javascript',
@@ -191,50 +183,40 @@ export async function findByIdForAuth(roomId: string): Promise<RoomDocument | nu
     .populate('participants', 'name email role');
 }
 
-/**
- * Join by invite code: claim the candidate seat AND add the user to
- * `participants` (idempotent — re-joining is a no-op).
- */
-export async function joinByInviteCode(
-  inviteCode: string,
-  userId: string,
-  userEmail?: string
-): Promise<RoomDocument> {
+/** Join by invite code: claim the candidate seat AND add the user to participants. */
+export async function joinByInviteCode(inviteCode: string, userId: string, userEmail?: string): Promise<RoomDocument> {
   const room = await Room.findOne({ inviteCode: inviteCode.toUpperCase().trim() });
-  if (!room) throw AppError.notFound('Room not found');
-  if (room.status === 'completed') throw AppError.conflict('This room is no longer accepting participants');
+  if (!room) throw new Error('Room not found');
+  if (room.status === 'completed') throw new Error('This room is no longer accepting participants');
 
   const uid = new Types.ObjectId(userId);
   const parts: unknown[] = room.participants ?? [];
-  const already = parts.some((p) => userIdsMatch(String(p), userId));
+  const already = parts.some((p: unknown) => userIdsMatch(String(p), userId));
   if (!already) room.participants = [...(parts as Types.ObjectId[]), uid];
   if (!room.candidateId) room.candidateId = uid;
   await room.save();
 
   const populated = await findByIdForAuth(String(room._id));
-  if (!populated) throw AppError.notFound('Room not found');
-  // Safety: the joining user is now a participant by construction.
+  if (!populated) throw new Error('Room not found');
   assertParticipant(populated, userId, userEmail);
   return populated;
 }
 
-/**
- * Legacy `POST /:roomId/join` — claim the seat by room ID.
- */
+/** Legacy `POST /:roomId/join` — claim the seat by room ID. */
 export async function joinRoom(roomId: string, userId: string, userEmail?: string): Promise<RoomDocument> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
-  if (room.status === 'completed') throw AppError.conflict('This room is no longer accepting participants');
+  if (!room) throw new Error('Room not found');
+  if (room.status === 'completed') throw new Error('This room is no longer accepting participants');
 
   const uid = new Types.ObjectId(userId);
   const parts: unknown[] = room.participants ?? [];
-  const already = parts.some((p) => userIdsMatch(String(p), userId));
+  const already = parts.some((p: unknown) => userIdsMatch(String(p), userId));
   if (!already) room.participants = [...(parts as Types.ObjectId[]), uid];
   if (!room.candidateId) room.candidateId = uid;
   await room.save();
 
   const populated = await findByIdForAuth(roomId);
-  if (!populated) throw AppError.notFound('Room not found');
+  if (!populated) throw new Error('Room not found');
   assertParticipant(populated, userId, userEmail);
   return populated;
 }
@@ -247,9 +229,9 @@ export async function updateStatus(
   userEmail?: string
 ): Promise<RoomDocument> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
+  if (!room) throw new Error('Room not found');
   if (!userCanParticipate(room, userId, userEmail)) {
-    throw AppError.forbidden('Only a participant can change room status');
+    throw new Error('Only a participant can change room status');
   }
   room.status = status;
   if (status === 'live') room.startRequestedByCandidate = false;
@@ -267,20 +249,20 @@ export async function setNotes(
   userEmail?: string
 ): Promise<RoomDocument> {
   const room = await Room.findById(roomId).select('+notes');
-  if (!room) throw AppError.notFound('Room not found');
-  if (!userCanParticipate(room, userId, userEmail)) throw AppError.forbidden('You are not a participant in this room');
+  if (!room) throw new Error('Room not found');
+  if (!userCanParticipate(room, userId, userEmail)) throw new Error('You are not a participant in this room');
   room.notes = notes;
   await room.save();
   // Return WITHOUT notes to keep the response shape identical for the UI.
   const clean = await Room.findById(roomId);
-  if (!clean) throw AppError.notFound('Room not found');
+  if (!clean) throw new Error('Room not found');
   return clean;
 }
 
 export async function getNotes(roomId: string, userId: string, userEmail?: string): Promise<string> {
   const room = await Room.findById(roomId).select('+notes');
-  if (!room) throw AppError.notFound('Room not found');
-  if (!userCanParticipate(room, userId, userEmail)) throw AppError.forbidden('You are not a participant in this room');
+  if (!room) throw new Error('Room not found');
+  if (!userCanParticipate(room, userId, userEmail)) throw new Error('You are not a participant in this room');
   return room.notes ?? '';
 }
 
@@ -291,8 +273,8 @@ export async function getTimer(
   userEmail?: string
 ): Promise<{ isRunning: boolean; startedAt: string | null; pausedMs: number }> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
-  if (!userCanParticipate(room, userId, userEmail)) throw AppError.forbidden('Not a participant');
+  if (!room) throw new Error('Room not found');
+  if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
   return timerState(room);
 }
 
@@ -303,10 +285,10 @@ export async function startTimer(
   userEmail?: string
 ): Promise<{ isRunning: boolean; startedAt: string | null; pausedMs: number }> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
-  if (!userCanParticipate(room, userId, userEmail)) throw AppError.forbidden('Not a participant');
+  if (!room) throw new Error('Room not found');
+  if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
   if (!userIdsMatch(String(room.interviewerId), userId)) {
-    throw AppError.forbidden('Only the interviewer can control the timer');
+    throw new Error('Only the interviewer can control the timer');
   }
   const t = normalizeTimer(room);
   if (!t.isRunning) {
@@ -323,8 +305,8 @@ export async function stopTimer(
   userEmail?: string
 ): Promise<{ isRunning: boolean; startedAt: string | null; pausedMs: number }> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
-  if (!userCanParticipate(room, userId, userEmail)) throw AppError.forbidden('Not a participant');
+  if (!room) throw new Error('Room not found');
+  if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
   const t = normalizeTimer(room);
   if (userIdsMatch(String(room.interviewerId), userId) && t.isRunning && t.startedAt) {
     room.timer = {
@@ -344,10 +326,10 @@ export async function resetTimer(
   userEmail?: string
 ): Promise<{ isRunning: boolean; startedAt: string | null; pausedMs: number }> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
-  if (!userCanParticipate(room, userId, userEmail)) throw AppError.forbidden('Not a participant');
+  if (!room) throw new Error('Room not found');
+  if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
   if (!userIdsMatch(String(room.interviewerId), userId)) {
-    throw AppError.forbidden('Only the interviewer can control the timer');
+    throw new Error('Only the interviewer can control the timer');
   }
   room.timer = { isRunning: false, startedAt: undefined, pausedMs: 0 };
   await room.save();
@@ -363,9 +345,9 @@ export async function getRating(
   userEmail?: string
 ): Promise<number | undefined> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
+  if (!room) throw new Error('Room not found');
   if (!userIdsMatch(String(room.interviewerId), userId)) {
-    throw AppError.forbidden('Only the interviewer can view rating');
+    throw new Error('Only the interviewer can view rating');
   }
   return room.rating;
 }
@@ -377,9 +359,9 @@ export async function setRating(
   userEmail?: string
 ): Promise<RoomDocument> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
+  if (!room) throw new Error('Room not found');
   if (!userIdsMatch(String(room.interviewerId), userId)) {
-    throw AppError.forbidden('Only the interviewer can set rating');
+    throw new Error('Only the interviewer can set rating');
   }
   room.rating = rating;
   await room.save();
@@ -394,8 +376,8 @@ export async function setLanguage(
   userEmail?: string
 ): Promise<RoomDocument> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
-  if (!userCanParticipate(room, userId, userEmail)) throw AppError.forbidden('Not a participant');
+  if (!room) throw new Error('Room not found');
+  if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
   room.language = language;
   await room.save();
   return room;
@@ -408,10 +390,10 @@ export async function requestStart(
   userEmail?: string
 ): Promise<RoomDocument> {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
-  if (!userCanParticipate(room, userId, userEmail)) throw AppError.forbidden('Not a participant');
+  if (!room) throw new Error('Room not found');
+  if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
   if (userIdsMatch(String(room.interviewerId), userId)) {
-    throw AppError.forbidden('The interviewer cannot request start');
+    throw new Error('The interviewer cannot request start');
   }
 
   room.startRequestedByCandidate = true;
@@ -421,7 +403,7 @@ export async function requestStart(
   getSocketBus()?.to(roomId).emit('room:start-requested', { roomId: String(room._id) });
 
   const populated = await findByIdForAuth(String(room._id));
-  if (!populated) throw AppError.notFound('Room not found');
+  if (!populated) throw new Error('Room not found');
   return populated;
 }
 
@@ -433,11 +415,11 @@ export async function getMessages(
   before?: Date
 ) {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
+  if (!room) throw new Error('Room not found');
   assertParticipant(room, userId);
   const query: Record<string, unknown> = { roomId };
   if (before) query.createdAt = { $lt: before };
-  return Message.find(query)
+  return MessageModel.find(query)
     .sort({ createdAt: -1 })
     .limit(limit)
     .lean();
@@ -451,10 +433,10 @@ export async function addMessage(
   senderRole?: string
 ) {
   const room = await Room.findById(roomId);
-  if (!room) throw AppError.notFound('Room not found');
+  if (!room) throw new Error('Room not found');
   assertParticipant(room, senderId);
   const sender = await User.findById(senderId).select('name role').lean();
-  const message = await Message.create({
+  const message = await MessageModel.create({
     roomId,
     senderId,
     text,

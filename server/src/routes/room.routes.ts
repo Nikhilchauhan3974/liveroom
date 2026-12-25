@@ -21,6 +21,7 @@ import {
   setRating,
   requestStart,
   setLanguage,
+  generateRoomSummary
 } from '../controllers/room.controller';
 import {
   createRoomBody,
@@ -33,6 +34,7 @@ import {
   joinBody,
   ratingBody,
   languageBody,
+  summaryParam
 } from '../validators/room.validator';
 import { makeLimiter } from '../middlewares/rateLimit.middleware';
 
@@ -135,6 +137,14 @@ router.post(
   validateParams(roomParam),
   validateBody(messageBody),
   addMessage
+);
+
+// AI-powered interview summary (interviewer only)
+router.post(
+  '/:roomId/summary',
+  requireRole('interviewer'),
+  validateParams(roomParam),
+  generateRoomSummary
 );
 
 export default router;

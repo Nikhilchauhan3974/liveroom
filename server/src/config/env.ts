@@ -20,6 +20,9 @@ const envSchema = z.object({
   JWT_EXPIRES_IN: z.string().default('7d'),
   MONGO_URI: z.string().min(1, 'MONGO_URI is required'),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
+  // Supabase PostgreSQL connection
+  SUPABASE_URL: z.string().url('SUPABASE_URL must be a valid URL').optional(),
+  SUPABASE_SERVICE_ROLE_KEY: z.string().min(1, 'SUPABASE_SERVICE_ROLE_KEY is required').optional(),
 });
 
 export type Env = z.infer<typeof envSchema>;

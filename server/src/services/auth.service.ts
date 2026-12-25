@@ -42,30 +42,6 @@ interface ResponseCookieLike {
   path: string;
 }
 
-function toAuthUser(doc: UserDocument): AuthUser {
-  return { id: doc._id.toString(), name: doc.name, email: doc.email, role: doc.role };
-}
-
-export interface SignupInput {
-  name: string;
-  email: string;
-  password: string;
-  role: UserRole;
-}
-
-export async function signup(input: SignupInput): Promise<{ user: AuthUser; token: string }> {
-  const email = input.email.toLowerCase();
-  const existing = await User.findOne({ email });
-  if (existing) {
-    throw AppError.conflict('An account with this email already exists');
-  }
-  // The pre-save hook hashes the password; `user.password` never leaves this layer
-  // because it is `select: false`.
-  const user = await User.create({ ...input, email });
-  const token = signToken(user);
-  return { user: toAuthUser(user), token };
-}
-
 /** Single place that mints JWTs — consistent sub/role/email claims everywhere. */
 function signToken(user: UserDocument): string {
   return jwt.sign(
@@ -75,12 +51,29 @@ function signToken(user: UserDocument): string {
   );
 }
 
-export interface LoginInput {
-  email: string;
-  password: string;
+/** Verify that an account still exists (used by GET /api/auth/me). */
+export async function me(userId: string): Promise<AuthUser> {
+  const user = await User.findById(userId);
+  if (!user) throw AppError.unauthorized('Session no longer valid');
+  return { id: user._id.toString(), name: user.name, email: user.email, role: user.role };
 }
 
-export async function login(input: LoginInput): Promise<{ user: AuthUser; token: string }> {
+/** Sign up a new user. */
+export async function signup(input: { name: string; email: string; password: string; role: UserRole }): Promise<{ user: AuthUser; token: string }> {
+  const email = input.email.toLowerCase();
+  const existing = await User.findOne({ email });
+  if (existing) {
+    throw AppError.conflict('An account with this email already exists');
+  }
+  // The pre-save hook hashes the password; `user.password` never leaves this layer
+  // because it is `select: false`.
+  const user = await User.create({ ...input, email });
+  const token = signToken(user);
+  return { user: { id: user._id.toString(), name: user.name, email: user.email, role: user.role }, token };
+}
+
+/** Login with email/password. */
+export async function login(input: { email: string; password: string }): Promise<{ user: AuthUser; token: string }> {
   // .select('+password') explicitly opts back into the hidden field —
   // the ONLY place in the codebase that touches the hash.
   const user = await User.findOne({ email: input.email.toLowerCase() }).select('+password');
@@ -91,12 +84,5 @@ export async function login(input: LoginInput): Promise<{ user: AuthUser; token:
   const ok = await user.comparePassword(input.password);
   if (!ok) throw AppError.unauthorized('Invalid email or password');
 
-  return { user: toAuthUser(user), token: signToken(user) };
-}
-
-/** Verify that an account still exists (used by GET /api/auth/me). */
-export async function me(userId: string): Promise<AuthUser> {
-  const user = await User.findById(userId);
-  if (!user) throw AppError.unauthorized('Session no longer valid');
-  return toAuthUser(user);
+  return { user: { id: user._id.toString(), name: user.name, email: user.email, role: user.role }, token: signToken(user) };
 }

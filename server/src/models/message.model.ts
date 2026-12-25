@@ -1,24 +1,33 @@
-import mongoose, { Schema, Document, Types } from 'mongoose';
+import mongoose, { Schema, Document } from 'mongoose';
 
-export interface MessageDocument extends Document {
-  roomId: Types.ObjectId;
-  senderId: Types.ObjectId;
-  /** Denormalized at create time so history reads don't require population. */
+export interface Message {
+  id: string;
+  roomId: string;
+  senderId: string;
   senderName?: string;
   senderRole?: string;
   text: string;
-  createdAt: Date;
+  createdAt: string;
 }
 
-const messageSchema = new Schema<MessageDocument>(
-  {
-    roomId: { type: Schema.Types.ObjectId, ref: 'Room', required: true, index: true },
-    senderId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
-    senderName: { type: String },
-    senderRole: { type: String },
-    text: { type: String, required: true, trim: true },
-  },
-  { timestamps: { createdAt: true, updatedAt: false } }
-);
+const messageSchema = new Schema({
+  roomId: { type: Schema.Types.ObjectId, ref: 'Room', required: true, index: true },
+  senderId: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+  senderName: { type: String },
+  senderRole: { type: String },
+  text: { type: String, required: true, trim: true },
+}, { timestamps: { createdAt: true, updatedAt: false } });
 
-export const Message = mongoose.model<MessageDocument>('Message', messageSchema);
+messageSchema.methods.toInterface = function(): Message {
+  return {
+    id: this._id.toString(),
+    roomId: this.roomId,
+    senderId: this.senderId,
+    senderName: this.senderName,
+    senderRole: this.senderRole,
+    text: this.text,
+    createdAt: this.createdAt.toISOString(),
+  };
+};
+
+export const MessageModel = mongoose.model<Message>('Message', messageSchema);
