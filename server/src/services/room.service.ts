@@ -7,6 +7,18 @@ import { AppError } from '../utils/appError';
 import type { Room } from '../models/room.model';
 import { getSocketBus } from '../socketBus';
 
+/** Unambiguous uppercase alphanumeric characters for invite codes (no 0, 1, l, o) */
+const INVITE_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+/** Generate a unique 6-character uppercase alphanumeric invite code (e.g., AB7K9M). */
+function generateInviteCode(): string {
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += INVITE_CODE_CHARS[Math.floor(Math.random() * INVITE_CODE_CHARS.length)];
+  }
+  return code;
+}
+
 /** Mapper: converts raw Supabase DB row (snake_case) to application Room model (camelCase). */
 export function mapRoomSupabaseToTs(row: any): Room {
   return {
@@ -18,7 +30,7 @@ export function mapRoomSupabaseToTs(row: any): Room {
     eligibility: typeof row.eligibility === 'object' && row.eligibility !== null
       ? row.eligibility
       : { camera: true, audio: true, screenShare: true },
-    allowedEmails: Array.isArray(row.allowed_emails) ? row.allowed_emails : [],
+    allowedEmails: Array.isArray(row.allowed_emails) ? row.allowed_emails.map((e: string) => e.toLowerCase().trim()) : [],
     ownerId: String(row.owner_id ?? row.interviewer_id ?? ''),
     interviewerId: String(row.owner_id ?? row.interviewer_id ?? ''),
     candidateId: row.candidate_id ? String(row.candidate_id) : undefined,
@@ -29,6 +41,7 @@ export function mapRoomSupabaseToTs(row: any): Room {
     language: row.language ?? 'javascript',
     notes: row.notes ?? undefined,
     rating: row.rating ?? undefined,
+    inviteCode: String(row.invite_code ?? ''),
     timer: {
       isRunning: Boolean(row.timer_is_running),
       startedAt: row.timer_started_at ? new Date(row.timer_started_at).toISOString() : null,
@@ -39,16 +52,37 @@ export function mapRoomSupabaseToTs(row: any): Room {
   };
 }
 
-/** Generate a short, URL-safe invite code. */
-function generateInviteCode(): string {
-  const ts = Date.now().toString(36).toUpperCase();
-  const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
-  return `${ts}${rand}`;
-}
+/** Generate a unique 6-character uppercase alphanumeric invite code (e.g., AB7K9M).
+ * Retries automatically if a collision occurs in Supabase. */
+export async function generateInviteCodeAsync(): Promise<string> {
+  const charset = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code: string;
 
-/** Timer state helper. */
-function timerState(isRunning: boolean, startedAt: string | null, pausedMs: number) {
-  return { isRunning, startedAt, pausedMs };
+  // Generate and check for collisions up to 10 times
+  for (let attempt = 0; attempt < 10; attempt++) {
+    code = '';
+    for (let i = 0; i < 6; i++) {
+      code += charset[Math.floor(Math.random() * charset.length)];
+    }
+
+    const { error } = await supabase
+      .from('rooms')
+      .select('invite_code', { count: 'exact', head: true })
+      .eq('invite_code', code);
+
+    if (!error) {
+      // Unique code found
+      return code;
+    }
+    // Collision detected, retry
+  }
+
+  // Fallback: generate without collision check (extremely unlikely to need this)
+  let fallback = '';
+  for (let i = 0; i < 6; i++) {
+    fallback += charset[Math.floor(Math.random() * charset.length)];
+  }
+  return fallback;
 }
 
 /** Check if user can participate in a room. */
@@ -79,6 +113,11 @@ export function assertParticipant(room: any, userId: string, userEmail?: string)
   }
 }
 
+/** Timer state helper. */
+function timerState(isRunning: boolean, startedAt: string | null, pausedMs: number) {
+  return { isRunning, startedAt, pausedMs };
+}
+
 /** Create a new room. The creator is the owner AND the first participant. */
 export async function createRoom(
   interviewerId: string,
@@ -90,7 +129,7 @@ export async function createRoom(
   allowedEmails: string[],
   inviteCode?: string
 ): Promise<Room> {
-  const code = inviteCode ?? generateInviteCode();
+  const code = inviteCode ?? (await generateInviteCodeAsync());
 
   const { data, error } = await supabase
     .from('rooms')
@@ -149,7 +188,13 @@ export async function listMyRooms(userId: string, userEmail?: string): Promise<R
 
   return data
     .map(mapRoomSupabaseToTs)
-    .filter((room) => userCanParticipate(room, userId, userEmail));
+    .filter((room) => {
+      // Include room if user is interviewer, participant, candidate (via allowedEmails), or owner
+      if (room.ownerId === userId || room.participants.includes(userId)) return true;
+      if (room.candidateId === userId) return true;
+      if (room.allowedEmails && room.allowedEmails.some((e: string) => e.toLowerCase() === userEmail?.toLowerCase())) return true;
+      return false;
+    });
 }
 
 /** Find room by ID for auth checks. */

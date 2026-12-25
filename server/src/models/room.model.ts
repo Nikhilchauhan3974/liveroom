@@ -52,6 +52,7 @@ export type Room = {
   language: string;
   notes?: string; // Private interviewer notes
   rating?: number; // 1-5, private to owner
+  inviteCode?: string; // Short 6-char alphanumeric code
   timer: {
     isRunning: boolean;
     startedAt: string | null;
