@@ -5,13 +5,13 @@ info:
   description: |
     REST API for LiveRoom, a real-time technical interview platform.
 
-    **Auth model:** JWT stored in an httpOnly cookie named `auth_token`
+    ##Auth model:## JWT stored in an httpOnly cookie named `auth_token`
     (set by `POST /api/auth/login` and `POST /api/auth/signup`). All
     protected routes read the cookie; the client never sees the token.
 
-    **Rate limiting:** `/api/auth/login` and `/api/auth/signup` allow 10
-    *failed* attempts per 15 minutes per IP (successful attempts don't
-    count). Exceeding it returns 429 with `RateLimit-*` headers.
+    ##Rate limiting:## `/api/auth/login` and `/api/auth/signup` allow 10
+    #failed# attempts per 15 minutes per IP (successful attempts don't
+    count). Exceeding it returns 429 with `RateLimit-#` headers.
   tags:
     - name: health
     - name: auth
