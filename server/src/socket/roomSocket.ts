@@ -1,5 +1,29 @@
 import type { Server, Socket } from 'socket.io';
 import { supabase } from '../db';
+import {
+  assertParticipant,
+  mapRoomSupabaseToTs,
+  generateInviteCodeAsync,
+  findByInviteCode,
+  listMyRooms,
+  findByIdForAuth,
+  createRoom,
+  joinByInviteCode,
+  joinRoom,
+  updateStatus,
+  setNotes,
+  getNotes,
+  getMessages,
+  addMessage,
+  getRating,
+  setRating,
+  setLanguage,
+  requestStart,
+  getTimer,
+  startTimer,
+  stopTimer,
+  resetTimer
+} from '../services/room.service';
 
 /**
  * Room-scoped Socket.IO events — chat, presence, code-language, timer relay.
@@ -58,7 +82,28 @@ export function initRoomSocket(io: Server) {
     // Join a room
     socket.on('room:join', async (roomId: string, ack?: (r: any) => void) => {
       try {
+        // Check participation + auto-add if email matches allowedEmails
+        const { data: room, error: roomError } = await supabase
+          .from('rooms')
+          .select('*')
+          .eq('id', roomId)
+          .single();
+
+        if (roomError || !room) return ack?.({ ok: false, error: 'Room not found' });
+
+        const authResult = assertParticipant(room, user.id, user.email);
+        if (!authResult.allowed) return ack?.({ ok: false, error: 'Not a participant' });
+
+        // If auto-added, persist the participant update
+        if (authResult.autoAdded) {
+          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
+        }
+
         joinRoomInternal(roomId);
+
+        // Broadcast updated presence to everyone in the room
+        io.to(roomId).emit('room:presence', { roomId, users: rosterFor(roomId) });
+
         ack?.({ ok: true });
       } catch (err) {
         ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
@@ -84,12 +129,14 @@ export function initRoomSocket(io: Server) {
 
         if (roomError || !room) return ack?.({ ok: false, error: 'Room not found' });
 
-        // Check participation
-        const participantCheck = room.participants?.some((p: string) => p === user.id) ||
-          room.owner_id === user.id ||
-          room.candidate_id === user.id;
+        // Check participation using assertParticipant
+        const authResult = assertParticipant(room, user.id, user.email);
+        if (!authResult.allowed) return ack?.({ ok: false, error: 'Not a participant' });
 
-        if (!participantCheck) return ack?.({ ok: false, error: 'Not a participant' });
+        // If auto-added, persist the participant update
+        if (authResult.autoAdded) {
+          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
+        }
 
         const { data: sender, error: senderError } = await supabase
           .from('users')
@@ -145,14 +192,16 @@ export function initRoomSocket(io: Server) {
 
         if (roomError || !room) return;
 
-        // Check participation
-        const participantCheck = room.participants?.some((p: string) => p === user.id) ||
-          room.owner_id === user.id ||
-          room.candidate_id === user.id;
-
-        if (!participantCheck) {
+        // Check participation using assertParticipant
+        const authResult = assertParticipant(room, user.id, user.email);
+        if (!authResult.allowed) {
           ack?.({ ok: false, error: 'Permission denied' });
           return;
+        }
+
+        // If auto-added, persist the participant update
+        if (authResult.autoAdded) {
+          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
         }
 
         const { error: updateError } = await supabase
@@ -184,14 +233,16 @@ export function initRoomSocket(io: Server) {
 
         if (roomError || !room) return;
 
-        // Check participation
-        const participantCheck = room.participants?.some((p: string) => p === user.id) ||
-          room.owner_id === user.id ||
-          room.candidate_id === user.id;
-
-        if (!participantCheck) {
+        // Check participation using assertParticipant
+        const authResult = assertParticipant(room, user.id, user.email);
+        if (!authResult.allowed) {
           ack?.({ ok: false, error: 'Permission denied' });
           return;
+        }
+
+        // If auto-added, persist the participant update
+        if (authResult.autoAdded) {
+          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
         }
 
         const { error: updateError } = await supabase
@@ -223,14 +274,16 @@ export function initRoomSocket(io: Server) {
 
         if (roomError || !room) return;
 
-        // Check participation and interviewer role
-        const participantCheck = room.participants?.some((p: string) => p === user.id) ||
-          room.owner_id === user.id ||
-          room.candidate_id === user.id;
-
-        if (!participantCheck) {
+        // Check participation and interviewer role using assertParticipant
+        const authResult = assertParticipant(room, user.id, user.email);
+        if (!authResult.allowed) {
           ack?.({ ok: false, error: 'Permission denied' });
           return;
+        }
+
+        // If auto-added, persist the participant update
+        if (authResult.autoAdded) {
+          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
         }
 
         let startedAtOut = room.timer.startedAt;
