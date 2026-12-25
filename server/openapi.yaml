@@ -547,3 +547,90 @@ components:
         senderName: { type: string }
         text: { type: string }
         createdAt: { type: string, format: date-time }
+
+/**
+ * POST /api/rooms/{roomId}/summary
+ * Generate an AI-powered interview summary using Gemini API.
+ * Only the interviewer can trigger this.
+ * 
+ * This endpoint uses the Gemini Interactions API to analyze the chat transcript
+ * from the interview and generate a concise summary including key topics,
+ * candidate skills, areas for further exploration, and overall assessment.
+ * 
+ * The summary is saved as private interviewer notes and is never shared with
+ * the candidate.
+ */
+'/api/rooms/{roomId}/summary':
+  post:
+    tags: [rooms]
+    summary: Generate AI-powered interview summary using Gemini API
+    security:
+      - cookieAuth: []
+    parameters:
+      - name: roomId
+        in: path
+        required: true
+        schema:
+          type: string
+        description: The room ID
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              force:
+                type: boolean
+                description: Force summary generation even if notes exist
+                default: false
+    responses:
+      '200':
+        description: AI summary generated successfully
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                summary:
+                  type: string
+                  description: The AI-generated interview summary in markdown
+                saved:
+                  type: boolean
+                  description: Whether the summary was saved as notes
+      '401':
+        description: Unauthorized - user is not the interviewer
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: string
+      '403':
+        description: Forbidden - user is not a participant in this room
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: string
+      '404':
+        description: Room not found
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: string
+      '500':
+        description: Gemini API key not configured or API error
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message:
+                  type: string

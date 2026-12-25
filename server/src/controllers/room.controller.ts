@@ -241,3 +241,16 @@ export async function setLanguage(req: Request, res: Response, next: NextFunctio
     next(err);
   }
 }
+
+export async function generateRoomSummary(
+  req: Request<{ roomId: string }>,
+  res: Response,
+  next: NextFunction
+) {
+  try {
+    const result = await import('../controllers/summary.controller');
+    await result.generateRoomSummary(req, res);
+  } catch (err) {
+    next(err);
+  }
+}

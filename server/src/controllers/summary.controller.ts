@@ -6,10 +6,10 @@ import { createAISummary, getRoomTranscript } from '../services/ai-summary.servi
  * Generate an AI-powered interview summary using Gemini API.
  * Only the interviewer can trigger this.
  */
-export function generateRoomSummary(
+export async function generateRoomSummary(
   req: Request<{ roomId: string }>,
   res: Response
-): void {
+): Promise<void> {
   const { roomId } = req.params;
   const userId = (req as any).user?.id;
   const userEmail = (req as any).user?.email;
