@@ -1,93 +1,213 @@
-import { useEffect, useRef, useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
-import { roomsApi, type Room, type Message, ApiError } from '../lib/api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useParams, useNavigate } from 'react-router-dom';
+import { ArrowLeft, Check, Copy, Star } from 'lucide-react';
+import { roomsApi, type Room, type Message, type PresenceUser, type RoomLanguage, ApiError } from '../lib/api';
+import { VITE_API_URL } from '../lib/apiConfig';
 import { useAuth } from '../lib/auth';
+import { getSocket } from '../lib/socket';
 import { PrimaryButton, ErrorBanner, Field } from '../components/form';
 import CollabEditor from '../components/CollabEditor';
 import Timer from '../components/Timer';
 
+type SideTab = 'chat' | 'timer' | 'notes';
+
+const LANGUAGES: { value: RoomLanguage; label: string }[] = [
+  { value: 'javascript', label: 'JavaScript' },
+  { value: 'typescript', label: 'TypeScript' },
+  { value: 'python', label: 'Python' },
+  { value: 'java', label: 'Java' },
+  { value: 'cpp', label: 'C++' },
+];
+
+const STATUS_STYLE: Record<string, string> = {
+  pending: 'bg-amber-400/10 text-amber-300 border-amber-400/40',
+  upcoming: 'bg-sky-400/10 text-sky-300 border-sky-400/40',
+  live: 'bg-emerald-400/10 text-emerald-300 border-emerald-400/40',
+  completed: 'bg-slate-500/10 text-slate-400 border-slate-500/40',
+};
+
 /**
- * Room view — the main interview workspace.
- * Contains: chat sidebar, collaborative editor placeholder, timer, and private notes (interviewer only).
+ * Live interview room — responsive split-pane:
+ *   main pane : shared code editor (Yjs + Monaco, language selector)
+ *   right bar : tabs → Chat / Timer / Notes & Rating (notes tab is
+ *               interviewer-only; candidates never see it).
+ * Top bar     : back link, title, status, eligibility pills, presence
+ *               avatars, copy invite, connection status.
  */
 export default function RoomPage() {
   const { user } = useAuth();
-  const { roomId } = useParams<{ roomId: string }>();
+  const { roomId = '' } = useParams<{ roomId: string }>();
   const navigate = useNavigate();
 
   const [room, setRoom] = useState<Room | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [newMessage, setNewMessage] = useState('');
   const [notes, setNotes] = useState('');
+  const [rating, setRatingState] = useState(0);
+  const [language, setLanguage] = useState<RoomLanguage>('javascript');
+  const [presence, setPresence] = useState<PresenceUser[]>([]);
+  const [connected, setConnected] = useState(false);
+  const [sideTab, setSideTab] = useState<SideTab>('chat');
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [savingNotes, setSavingNotes] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isInterviewer, setIsInterviewer] = useState(false);
-
-  // Use fallback ID pattern: Mongoose may serialize as 'id' or '_id'
-  const effectiveRoomId = roomId || (room?.id ?? room?._id);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  const isInterviewer = !!room && (room.interviewer?.id === user?.id || room.interviewer?._id === user?.id);
+  const inviteUrl = `${VITE_API_URL}/join/${room?.inviteCode ?? ''}`;
+
   useEffect(() => {
-    if (!effectiveRoomId) return;
+    if (!roomId) return;
     loadRoom();
-  }, [effectiveRoomId]);
+  }, [roomId]);
 
   async function loadRoom() {
     setLoading(true);
     setError(null);
     try {
       const [roomData, messagesData] = await Promise.all([
-        roomsApi.get(effectiveRoomId!),
-        roomsApi.getMessages(effectiveRoomId!),
+        roomsApi.get(roomId),
+        roomsApi.getMessages(roomId, { limit: 100 }),
       ]);
       setRoom(roomData.room);
       setMessages(messagesData.messages.reverse()); // oldest first
-      setIsInterviewer(roomData.room.interviewer.id === user?.id);
-      if (isInterviewer) {
-        loadNotes();
+      setLanguage((roomData.room.language as RoomLanguage) ?? 'javascript');
+      if (roomData.room.interviewer?.id === user?.id) {
+        void loadPrivate(roomData.room.id ?? roomData.room._id ?? roomId);
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) {
         navigate('/app');
+        return;
       }
-      setError(err instanceof ApiError ? err.message : 'Failed to load room');
+      if (err instanceof ApiError && err.status === 403) {
+        setError('You are not a participant in this room.');
+      } else {
+        setError(err instanceof ApiError ? err.message : 'Failed to load room');
+      }
     } finally {
       setLoading(false);
     }
   }
 
-  async function loadNotes() {
-    if (!roomId) return;
+  async function loadPrivate(rid: string) {
     try {
-      const data = await roomsApi.getNotes(roomId);
-      setNotes(data.notes);
+      const [notesData, ratingData] = await Promise.all([roomsApi.getNotes(rid), roomsApi.getRating(rid)]);
+      setNotes(notesData.notes);
+      setRatingState(ratingData.rating ?? 0);
     } catch {
-      // Ignore notes errors
+      // Non-fatal: private data is unavailable; the tabs still render.
     }
   }
 
-  async function handleSendMessage(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newMessage.trim() || !roomId) return;
-    setSending(true);
-    setError(null);
+  // ---- Socket: presence, live chat, start-request pings, connection state
+  useEffect(() => {
+    const socket = getSocket();
+    const onConnect = () => setConnected(true);
+    const onDisconnect = () => setConnected(false);
+    const onPresence = (payload: { roomId: string; users: PresenceUser[] }) => {
+      if (payload.roomId === roomId) setPresence(payload.users ?? []);
+    };
+    const onChat = (msg: Message) => {
+      // Server broadcasts to everyone EXCEPT the sender; dedupe defensively.
+      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+    };
+    const onHistory = (msgs: Message[]) => {
+      // Restore path after reconnect: replace the local list.
+      setMessages(msgs ?? []);
+    };
+    const onStartRequested = (payload: { roomId: string }) => {
+      if (payload.roomId === roomId) setRoom((prev) => (prev ? { ...prev, startRequestedByCandidate: true } : prev));
+    };
+
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    socket.on('room:presence', onPresence);
+    socket.on('chat:message', onChat);
+    socket.on('chat:history', onHistory);
+    socket.on('room:start-requested', onStartRequested);
+
+    socket.emit('room:join', roomId, () => {
+      /* ack handled by the server-side presence broadcast */
+    });
+
+    return () => {
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+      socket.off('room:presence', onPresence);
+      socket.off('chat:message', onChat);
+      socket.off('chat:history', onHistory);
+      socket.off('room:start-requested', onStartRequested);
+      socket.emit('room:leave', roomId);
+    };
+  }, [roomId]);
+
+  // ---- Chat send (Enter or button)
+  const handleSend = useCallback(
+    async (e?: React.FormEvent) => {
+      e?.preventDefault();
+      const text = newMessage.trim();
+      if (!text || !roomId) return;
+      setSending(true);
+      try {
+        // Live-first: broadcast over the socket, then persist via REST.
+        getSocket().emit('chat:message', { roomId, text });
+        const { message } = await roomsApi.addMessage(roomId, text);
+        setMessages((prev) => [...prev, message]);
+        setNewMessage('');
+      } catch (err) {
+        setError(err instanceof ApiError ? err.message : 'Failed to send message');
+      } finally {
+        setSending(false);
+      }
+    },
+    [newMessage, roomId]
+  );
+
+  useEffect(() => {
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages]);
+
+  // ---- Language switching (REST persists; socket tells the other pane)
+  async function switchLanguage(lang: RoomLanguage) {
+    setLanguage(lang);
+    getSocket().emit('code:language', { roomId, language: lang });
     try {
-      await roomsApi.addMessage(roomId, newMessage.trim());
-      setNewMessage('');
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Failed to send message');
-    } finally {
-      setSending(false);
+      await roomsApi.setLanguage(roomId, lang);
+    } catch {
+      /* cosmetic failure — the peer still switched via the socket */
     }
   }
 
-  async function handleSaveNotes() {
-    if (!roomId || !isInterviewer) return;
+  // ---- Notes auto-save (debounced) + rating
+  const notesTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [notesSaved, setNotesSaved] = useState(false);
+
+  useEffect(() => {
+    if (!isInterviewer || !room) return;
+    notesTimer.current = setTimeout(async () => {
+      setSavingNotes(true);
+      try {
+        await roomsApi.setNotes(room.id ?? room._id ?? roomId, notes);
+        setNotesSaved(true);
+        setTimeout(() => setNotesSaved(false), 1200);
+      } catch {
+        /* keep the last good value; the Save button is the manual fallback */
+      } finally {
+        setSavingNotes(false);
+      }
+    }, 800);
+    return () => {
+      if (notesTimer.current) clearTimeout(notesTimer.current);
+    };
+  }, [notes, isInterviewer, room, roomId]);
+
+  async function saveNow() {
+    if (!isInterviewer) return;
     setSavingNotes(true);
-    setError(null);
     try {
       await roomsApi.setNotes(roomId, notes);
     } catch (err) {
@@ -97,27 +217,38 @@ export default function RoomPage() {
     }
   }
 
-  // Auto-scroll to bottom when messages change
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  async function pickRating(stars: number) {
+    if (!isInterviewer) return;
+    setRatingState(stars);
+    try {
+      await roomsApi.setRating(roomId, stars);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to save rating');
+    }
+  }
+
+  async function copyInvite() {
+    try {
+      await navigator.clipboard.writeText(inviteUrl);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      /* no-op */
+    }
+  }
 
   if (loading) {
     return (
-      <div className="flex min-h-screen items-center justify-center text-slate-400">
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-slate-400">
         <span className="inline-block h-6 w-6 animate-spin rounded-full border-2 border-slate-500 border-t-emerald-400" />
       </div>
     );
   }
 
-  if (!room || error) {
+  if (!room) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-8 text-center">
-        {error ? (
-          <ErrorBanner message={error} />
-        ) : (
-          <p className="text-slate-400">Room not found</p>
-        )}
+        {error ? <ErrorBanner message={error} /> : <p className="text-slate-400">Room not found</p>}
         <PrimaryButton onClick={() => navigate('/app')} className="mt-4 w-auto">
           Back to Dashboard
         </PrimaryButton>
@@ -125,161 +256,257 @@ export default function RoomPage() {
     );
   }
 
+  const eligibility: string[] = [];
+  if (room.eligibility?.camera) eligibility.push('Camera');
+  if (room.eligibility?.audio) eligibility.push('Audio');
+  if (room.eligibility?.screenShare) eligibility.push('Screen share');
+
+  const sideTabs: { key: SideTab; label: string; interviewerOnly?: boolean }[] = [
+    { key: 'chat', label: 'Chat' },
+    { key: 'timer', label: 'Timer' },
+    { key: 'notes', label: 'Notes & Rating', interviewerOnly: true },
+  ];
+
   return (
-    <div className="flex h-screen bg-slate-950">
-      {/* Main content: Editor + Chat */}
-      <div className="flex-1 flex flex-col min-w-0">
-        {/* Header */}
-        <header className="flex items-center justify-between gap-4 border-b border-slate-800 bg-slate-900 px-4 py-3 shrink-0">
-          <div>
-            <h1 className="font-semibold text-slate-100 truncate">{room.title}</h1>
-            <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5">
-              <span className={`inline-flex h-1.5 w-1.5 rounded-full ${
-                room.status === 'active' ? 'bg-emerald-400' :
-                room.status === 'completed' ? 'bg-slate-400' : 'bg-rose-400'
-              }`} />
-              <span className="capitalize">{room.status}</span>
-              <span>•</span>
-              <span>Interviewer: {room.interviewer.name}</span>
-              {room.candidate && (
-                <>
-                  <span>•</span>
-                  <span>Candidate: {room.candidate.name}</span>
-                </>
-              )}
-            </div>
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            {isInterviewer && (
-              <>
-                <select
-                  value={room.status}
-                  onChange={(e) => roomsApi.updateStatus(roomId!, e.target.value as Room['status'])}
-                  className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-sm text-slate-100 focus:ring-2 focus:border-emerald-400"
-                >
-                  <option value="active">Active</option>
-                  <option value="completed">Completed</option>
-                  <option value="archived">Archived</option>
-                </select>
-                <div className="flex items-center gap-2 ml-3">
-                  <label className="text-xs text-slate-400">Timer:</label>
-                  <Timer roomId={room.id} isInterviewer />
-                </div>
-              </>
-            )}
-          </div>
-        </header>
+    <div className="flex h-screen flex-col bg-slate-950 text-slate-100">
+      {/* ---- Top bar ---- */}
+      <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-slate-800 bg-slate-900 px-4 py-3">
+        <Link to="/app" className="flex items-center gap-1.5 text-sm text-slate-400 transition hover:text-slate-200">
+          <ArrowLeft size={15} /> Back to Dashboard
+        </Link>
+        <h1 className="min-w-0 flex-1 truncate font-semibold text-slate-100">{room.title}</h1>
 
-        {/* Main area: Editor (left) + Chat/Notes (right) */}
-        <div className="flex-1 flex overflow-hidden">
-          {/* Collaborative editor — Yjs + Monaco over the shared socket */}
-          <div className="flex-1 flex flex-col min-w-0 border-r border-slate-800 bg-slate-950">
-            {user ? (
-              <CollabEditor roomId={room.id} userId={user.id} userName={user.name} />
-            ) : (
-              <div className="flex-1 flex items-center justify-center text-slate-500">Editor</div>
-            )}
-          </div>
+        <span className={`rounded-full border px-2.5 py-0.5 text-xs font-medium capitalize ${STATUS_STYLE[room.status] ?? ''}`}>
+          {room.status}
+        </span>
 
-          {/* Sidebar: Chat + Notes */}
-          <aside className="w-80 flex flex-col border-l border-slate-800 bg-slate-900 shrink-0">
-            {/* Tabs */}
-            <div className="flex border-b border-slate-800 shrink-0">
-              <button
-                className="flex-1 py-2 text-sm font-medium text-slate-300 border-b-2 border-emerald-400 bg-slate-800/50"
+        {eligibility.length > 0 && (
+          <div className="hidden items-center gap-1 md:flex">
+            {eligibility.map((e) => (
+              <span key={e} className="rounded-full bg-slate-800 px-2 py-0.5 text-[10px] text-slate-400">
+                {e}
+              </span>
+            ))}
+          </div>
+        )}
+
+        {/* Presence avatars */}
+        <div className="flex items-center gap-1.5" title={presence.map((p) => p.name || p.userId).join(', ') || 'No one online yet'}>
+          <div className="flex -space-x-1.5">
+            {presence.slice(0, 4).map((p, i) => (
+              <span
+                key={`${p.userId}-${i}`}
+                className="flex h-6 w-6 items-center justify-center rounded-full border border-slate-700 bg-slate-800 text-[10px] font-bold text-slate-200"
               >
-                Chat
-              </button>
-              {isInterviewer && (
-                <button className="flex-1 py-2 text-sm font-medium text-slate-500 hover:text-slate-300">
-                  Notes
-                </button>
-              )}
-            </div>
+                {(p.name || p.userId).slice(0, 1).toUpperCase()}
+              </span>
+            ))}
+          </div>
+          <span className="text-xs text-slate-400">{presence.length} online</span>
+        </div>
 
-            {/* Chat panel */}
-            <div className="flex-1 flex flex-col overflow-hidden">
-              {/* Messages list */}
-              <div className="flex-1 overflow-y-auto p-3 space-y-3">
+        <button
+          onClick={copyInvite}
+          className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 transition hover:border-slate-500"
+        >
+          {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+          {copied ? 'Copied' : 'Copy invite'}
+        </button>
+
+        <span className={`flex items-center gap-1.5 text-xs ${connected ? 'text-emerald-300' : 'text-rose-400'}`}>
+          <span className={`h-1.5 w-1.5 rounded-full ${connected ? 'bg-emerald-400' : 'bg-rose-400 animate-pulse'}`} />
+          {connected ? 'Connected' : 'Reconnecting…'}
+        </span>
+      </header>
+
+      {error && <div className="px-4 pt-3"><ErrorBanner message={error} /></div>}
+
+      {/* Start-request alert (both roles see their own signal; interviewer approves) */}
+      {room.startRequestedByCandidate && room.status !== 'live' && isInterviewer && (
+        <div className="flex items-center justify-between border-b border-amber-400/30 bg-amber-400/10 px-4 py-2 text-sm text-amber-300">
+          <span>The candidate is ready to start.</span>
+          <button
+            onClick={async () => {
+              try {
+                const { room: updated } = await roomsApi.updateStatus(roomId, 'live');
+                setRoom(updated);
+              } catch (err) {
+                setError(err instanceof ApiError ? err.message : 'Failed to start');
+              }
+            }}
+            className="rounded-lg bg-amber-400 px-3 py-1 text-xs font-semibold text-slate-950 transition hover:bg-amber-300"
+          >
+            Approve & start
+          </button>
+        </div>
+      )}
+
+      {/* ---- Split pane ---- */}
+      <div className="flex flex-1 overflow-hidden">
+        {/* Main pane: editor with language selector */}
+        <div className="flex flex-1 flex-col min-w-0 border-r border-slate-800">
+          <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2">
+            <select
+              value={language}
+              onChange={(e) => switchLanguage(e.target.value as RoomLanguage)}
+              aria-label="Editor language"
+              className="rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 text-xs text-slate-200 outline-none focus:border-emerald-400"
+            >
+              {LANGUAGES.map((l) => (
+                <option key={l.value} value={l.value}>{l.label}</option>
+              ))}
+            </select>
+            <span className="text-xs text-slate-500">Synced with your partner in real time</span>
+          </div>
+          <div className="min-h-0 flex-1">
+            {user ? (
+              <CollabEditor
+                roomId={roomId}
+                userId={user.id}
+                userName={user.name}
+                initialLanguage={language}
+                onLanguageChange={(l) => setLanguage(l as RoomLanguage)}
+              />
+            ) : (
+              <div className="flex h-full items-center justify-center text-slate-500">Editor</div>
+            )}
+          </div>
+        </div>
+
+        {/* Right sidebar: tabs */}
+        <aside className="flex w-80 shrink-0 flex-col border-l border-slate-800 bg-slate-900 xl:w-96">
+          <div className="flex border-b border-slate-800">
+            {sideTabs
+              .filter((t) => !t.interviewerOnly || isInterviewer)
+              .map((t) => (
+                <button
+                  key={t.key}
+                  onClick={() => setSideTab(t.key)}
+                  className={`flex-1 py-2.5 text-xs font-medium transition ${
+                    sideTab === t.key
+                      ? 'border-b-2 border-emerald-400 bg-slate-800/50 text-slate-100'
+                      : 'border-b-2 border-transparent text-slate-500 hover:text-slate-300'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+          </div>
+
+          {/* ---- Chat ---- */}
+          {sideTab === 'chat' && (
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="flex-1 overflow-y-auto p-3">
                 {messages.length === 0 ? (
-                  <p className="text-center text-sm text-slate-500 py-8">
-                    No messages yet. Start the conversation!
-                  </p>
+                  <p className="py-8 text-center text-sm text-slate-500">No messages yet. Start the conversation!</p>
                 ) : (
-                  messages.map((msg) => (
-                    <div
-                      key={msg.id}
-                      className={`flex gap-2 ${msg.senderId === user?.id ? 'flex-row-reverse' : ''}`}
-                    >
-                      <div
-                        className={`flex-1 max-w-[70%] ${
-                          msg.senderId === user?.id ? 'text-right' : ''
-                        }`}
-                      >
-                        <div className="flex items-baseline gap-1 mb-0.5">
-                          <span className="text-xs font-medium text-slate-300">
-                            {msg.senderName} {msg.senderId === user?.id ? '(You)' : ''}
-                          </span>
-                          <span className="text-xs text-slate-500">
-                            {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                          </span>
+                  <div className="space-y-3">
+                    {messages.map((msg) => {
+                      const mine = msg.senderId === user?.id;
+                      return (
+                        <div key={msg.id} className={`flex gap-2 ${mine ? 'flex-row-reverse' : ''}`}>
+                          <div className="flex max-w-[75%] flex-col">
+                            <div className="mb-0.5 flex items-baseline gap-1 text-xs">
+                              <span className="font-medium text-slate-300">
+                                {msg.senderName || (mine ? 'You' : 'Participant')}
+                                {msg.senderRole === 'interviewer' ? ' (interviewer)' : ''}
+                              </span>
+                              <span className="text-slate-500">
+                                {new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                              </span>
+                            </div>
+                            <div
+                              className={`inline-block rounded-2xl px-3 py-1.5 text-sm ${
+                                mine ? 'rounded-tr-md bg-emerald-500/20' : 'rounded-tl-md bg-slate-800'
+                              }`}
+                            >
+                              {msg.text}
+                            </div>
+                          </div>
                         </div>
-                        <div
-                          className={`inline-block rounded-2xl px-3 py-1.5 text-sm ${
-                            msg.senderId === user?.id
-                              ? 'bg-emerald-500/20 text-slate-100 rounded-tr-md'
-                              : 'bg-slate-800 text-slate-100 rounded-tl-md'
-                          }`}
-                        >
-                          {msg.text}
-                        </div>
-                      </div>
-                    </div>
-                  ))
+                      );
+                    })}
+                  </div>
                 )}
                 <div ref={messagesEndRef} />
               </div>
-
-              {/* Message input */}
-              <form onSubmit={handleSendMessage} className="border-t border-slate-800 p-3 shrink-0">
+              <form onSubmit={handleSend} className="shrink-0 border-t border-slate-800 p-3">
                 <div className="flex gap-2">
                   <input
                     type="text"
                     value={newMessage}
                     onChange={(e) => setNewMessage(e.target.value)}
                     placeholder="Type a message…"
-                    className="flex-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 outline-none focus:ring-2 focus:border-emerald-400"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-400/30"
                     disabled={sending}
                   />
-                  <PrimaryButton type="submit" loading={sending} className="w-auto">
-                    {sending ? 'Sending…' : 'Send'}
+                  <PrimaryButton type="submit" loading={sending} className="w-auto shrink-0">
+                    {sending ? '…' : 'Send'}
                   </PrimaryButton>
                 </div>
               </form>
             </div>
+          )}
 
-            {/* Notes panel (interviewer only) */}
-            {isInterviewer && (
-              <div className="flex-1 flex flex-col overflow-hidden">
-                <div className="flex-1 overflow-y-auto p-3">
-                  <Field label="Private Notes (Interviewer only)">
-                    <textarea
-                      value={notes}
-                      onChange={(e) => setNotes(e.target.value)}
-                      placeholder="Your private interview notes…"
-                      className="w-full h-full min-h-[200px] rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm text-slate-100 outline-none focus:ring-2 focus:border-emerald-400 resize-none"
-                    />
-                  </Field>
-                </div>
-                <div className="border-t border-slate-800 p-3 shrink-0">
-                  <PrimaryButton onClick={handleSaveNotes} loading={savingNotes} className="w-full">
-                    {savingNotes ? 'Saving…' : 'Save Notes'}
+          {/* ---- Timer ---- */}
+          {sideTab === 'timer' && (
+            <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6">
+              <Timer roomId={roomId} isInterviewer={isInterviewer} />
+              {isInterviewer ? (
+                <p className="max-w-[240px] text-center text-xs text-slate-500">
+                  You control the shared timer — the candidate sees the same clock in real time.
+                </p>
+              ) : (
+                <p className="max-w-[240px] text-center text-xs text-slate-500">
+                  The interviewer controls the timer. It will start when the interview begins.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* ---- Notes & Rating (interviewer only) ---- */}
+          {sideTab === 'notes' && isInterviewer && (
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="flex-1 overflow-y-auto p-3">
+                <Field label="Private notes (never visible to the candidate)">
+                  <textarea
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Strengths, gaps, follow-ups…"
+                    className="min-h-[180px] w-full resize-none rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-sm outline-none focus:border-emerald-400 focus:ring-2 focus:ring-emerald-400/30"
+                  />
+                </Field>
+                <div className="mt-3 flex items-center justify-between text-xs">
+                  <span className="text-slate-500">
+                    {savingNotes ? 'Saving…' : notesSaved ? 'Saved ✓' : 'Auto-saves as you type'}
+                  </span>
+                  <PrimaryButton onClick={saveNow} loading={savingNotes} className="w-auto">
+                    Save now
                   </PrimaryButton>
                 </div>
               </div>
-            )}
-          </aside>
-        </div>
+              <div className="shrink-0 border-t border-slate-800 p-3">
+                <span className="mb-1.5 block text-xs font-medium text-slate-400">Rate this candidate</span>
+                <div className="flex gap-1">
+                  {[1, 2, 3, 4, 5].map((n) => (
+                    <button
+                      key={n}
+                      onClick={() => pickRating(n)}
+                      aria-label={`${n} star${n > 1 ? 's' : ''}`}
+                      className="p-1 transition hover:scale-110"
+                    >
+                      <Star
+                        size={20}
+                        className={n <= rating ? 'fill-amber-400 text-amber-400' : 'text-slate-600'}
+                      />
+                    </button>
+                  ))}
+                </div>
+                {rating > 0 && <p className="mt-1 text-xs text-amber-300">Rated {rating}/5</p>}
+              </div>
+            </div>
+          )}
+        </aside>
       </div>
     </div>
   );

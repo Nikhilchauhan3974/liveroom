@@ -35,7 +35,11 @@ export function requireAuth(req: Request, _res: Response, next: NextFunction) {
     return next(AppError.unauthorized('Invalid or expired session'));
   }
 
-  const principal: AuthPrincipal = { id: payload.sub as string, role: payload.role as UserRole };
+  const principal: AuthPrincipal = {
+    id: payload.sub as string,
+    role: payload.role as UserRole,
+    email: typeof payload.email === 'string' ? payload.email : '',
+  };
   req.user = principal;
   next();
 }

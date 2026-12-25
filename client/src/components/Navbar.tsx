@@ -1,7 +1,12 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { LogOut } from 'lucide-react';
 import { useAuth } from '../lib/auth';
 
+/**
+ * Navbar — shown on /app and /room/:id (and the public header on /).
+ * Logo, current user, role badge, live status dot, working Logout.
+ */
 export default function Navbar() {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -49,15 +54,20 @@ export default function Navbar() {
         </a>
       </div>
       <div className="flex items-center gap-4">
-        <span
-          className="rounded-lg border border-slate-700 px-3 py-1.5 text-sm text-slate-300 hover:border-slate-500 transition"
-        >
+        <span className="rounded-lg border border-slate-700 px-3 py-1.5 text-sm text-slate-300">
           {user.name}
         </span>
         <span
           className={`rounded-full border px-3 py-1 text-xs font-medium ${user.role === 'interviewer' ? 'border-emerald-400/40 bg-emerald-400/10 text-emerald-300' : 'border-sky-400/40 bg-sky-400/10 text-sky-300'}`}
         >
           {user.role}
+        </span>
+        <span
+          className="hidden sm:flex items-center gap-1.5 text-xs text-emerald-300"
+          title="Your session is active"
+        >
+          <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+          Live
         </span>
         <button
           onClick={() => {
@@ -68,8 +78,9 @@ export default function Navbar() {
             });
           }}
           disabled={loggingOut}
-          className="rounded-lg border border-slate-700 px-3 py-1.5 text-sm text-slate-300 hover:border-slate-500 transition disabled:opacity-60"
+          className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-sm text-slate-300 hover:border-slate-500 transition disabled:opacity-60"
         >
+          <LogOut size={14} />
           {loggingOut ? 'Signing out…' : 'Sign out'}
         </button>
       </div>

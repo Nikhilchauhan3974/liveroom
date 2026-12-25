@@ -45,6 +45,10 @@ interface CollabEditorProps {
   roomId: string;
   userId: string;
   userName: string;
+  /** Language the room is currently in; remote `code:language` events switch it. */
+  initialLanguage?: string;
+  /** Called when the active language changes (locally or from a peer). */
+  onLanguageChange?: (language: string) => void;
 }
 
 /**
@@ -69,7 +73,7 @@ interface CollabEditorProps {
  * what we missed) AND push our full state (send what they missed) — CRDT
  * merge makes both idempotent, so the two sides converge exactly.
  */
-export default function CollabEditor({ roomId, userId, userName }: CollabEditorProps) {
+export default function CollabEditor({ roomId, userId, userName, initialLanguage = 'javascript', onLanguageChange }: CollabEditorProps) {
   const [status, setStatus] = useState<'connecting' | 'live' | 'syncing' | 'offline'>('connecting');
   const [peers, setPeers] = useState<Peer[]>([]);
   const editorElRef = useRef<HTMLDivElement>(null);
@@ -92,7 +96,17 @@ export default function CollabEditor({ roomId, userId, userName }: CollabEditorP
     awareness.setLocalStateField('userColor', colorFor(userId));
 
     // ---- Monaco model, bound to the Y.Text content.
-    const model = monaco.editor.createModel(ytext.toString(), 'typescript');
+    const model = monaco.editor.createModel(ytext.toString(), initialLanguage);
+
+    /** Switch the shared language (peer sent `code:language`). */
+    function onCodeLanguage(payload: { roomId: string; language: string }) {
+      if (disposed || payload.roomId !== roomId) return;
+      if (model.getLanguageId() !== payload.language) {
+        monaco.editor.setModelLanguage(model, payload.language);
+      }
+      onLanguageChange?.(payload.language);
+    }
+    socket.on('code:language', onCodeLanguage);
 
     /** Push every locally-made Y update to the room. */
     function onDocUpdate(update: Uint8Array, origin: unknown) {
@@ -213,6 +227,7 @@ export default function CollabEditor({ roomId, userId, userName }: CollabEditorP
       socket.emit('yjs-leave-room', roomId);
       socket.off('sync-update', onSyncUpdate);
       socket.off('awareness-update', onAwarenessUpdate);
+      socket.off('code:language', onCodeLanguage);
       awareness.off('change', onAwarenessChange);
       awareness.off('change', renderPeers);
       doc.off('update', onDocUpdate);
@@ -230,7 +245,7 @@ export default function CollabEditor({ roomId, userId, userName }: CollabEditorP
       setPeers([]);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomId]);
+  }, [roomId, initialLanguage]);
 
   return (
     <div className="flex h-full flex-col">

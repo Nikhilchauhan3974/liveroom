@@ -5,6 +5,7 @@ import {
   createRoom,
   listMyRooms,
   getRoomByInviteCode,
+  joinByInviteCode,
   joinRoom,
   getRoom,
   updateStatus,
@@ -16,6 +17,10 @@ import {
   timerStop,
   timerReset,
   getTimer,
+  getRating,
+  setRating,
+  requestStart,
+  setLanguage,
 } from '../controllers/room.controller';
 import {
   createRoomBody,
@@ -25,6 +30,9 @@ import {
   notesBody,
   messageBody,
   messagesQuery,
+  joinBody,
+  ratingBody,
+  languageBody,
 } from '../validators/room.validator';
 import { makeLimiter } from '../middlewares/rateLimit.middleware';
 
@@ -54,10 +62,13 @@ router.post(
   createRoom
 );
 
-// My rooms (interviewers see their created rooms, candidates the ones they joined)
+// My rooms (owned + participating + allowedEmails match — one unified view)
 router.get('/me', listMyRooms);
 
-// Candidate claims the seat in a room
+// Join a room by invite code (either role; claims the candidate seat when unclaimed)
+router.post('/join', validateBody(joinBody), joinByInviteCode);
+
+// Candidate claims the seat in a room (by room ID, legacy)
 router.post('/:roomId/join', requireRole('candidate'), validateParams(roomParam), joinRoom);
 
 // Room details (participants only — enforced in the service)
@@ -72,6 +83,9 @@ router.patch(
   updateStatus
 );
 
+// Candidate signals readiness (service emits `room:start-requested` to the room)
+router.post('/:roomId/request-start', validateParams(roomParam), requestStart);
+
 // Private interviewer notes (select:false in the schema + explicit .select('+notes'))
 router.get('/:roomId/notes', requireRole('interviewer'), validateParams(roomParam), getNotes);
 router.patch(
@@ -82,13 +96,29 @@ router.patch(
   setNotes
 );
 
-// Timer endpoints (interviewer-only)
+// Private interviewer rating (1–5)
+router.get('/:roomId/rating', requireRole('interviewer'), validateParams(roomParam), getRating);
+router.put(
+  '/:roomId/rating',
+  requireRole('interviewer'),
+  validateParams(roomParam),
+  validateBody(ratingBody),
+  setRating
+);
+
+// Timer control (interviewer-only): PATCH stays canonical, POST mirrors it
 router.patch('/:roomId/timer/start', requireRole('interviewer'), validateParams(roomParam), timerStart);
 router.patch('/:roomId/timer/stop', requireRole('interviewer'), validateParams(roomParam), timerStop);
 router.patch('/:roomId/timer/reset', requireRole('interviewer'), validateParams(roomParam), timerReset);
+router.post('/:roomId/timer/start', requireRole('interviewer'), validateParams(roomParam), timerStart);
+router.post('/:roomId/timer/stop', requireRole('interviewer'), validateParams(roomParam), timerStop);
+router.post('/:roomId/timer/reset', requireRole('interviewer'), validateParams(roomParam), timerReset);
 
 // Timer read (participants)
 router.get('/:roomId/timer', validateParams(roomParam), getTimer);
+
+// Shared editor language switch (participants)
+router.patch('/:roomId/language', validateParams(roomParam), validateBody(languageBody), setLanguage);
 
 // Chat history (REST fallback + initial-load for reconnection; live flow is Socket.IO)
 router.get(

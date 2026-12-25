@@ -3,12 +3,12 @@ import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth';
 import { ApiError } from '../lib/api';
 import AuthShell from '../components/AuthShell';
-import { Field, TextInput, SelectInput, PrimaryButton, ErrorBanner } from '../components/form';
+import { Field, TextInput, PrimaryButton, ErrorBanner } from '../components/form';
 
 type Role = 'interviewer' | 'candidate';
 
 /**
- * Signup with role selection.
+ * Signup with a segmented role toggle (interviewer / candidate).
  *
  * `role` is captured at signup time. (A more production-grade system
  * would add a separate admin-controlled promotion flow instead of
@@ -70,6 +70,27 @@ export default function SignupPage() {
       <form onSubmit={onSubmit} className="space-y-4" noValidate>
         {serverError ? <ErrorBanner message={serverError} /> : null}
 
+        <Field label="I'm joining as" error={null}>
+          {/* Segmented role toggle */}
+          <div className="grid grid-cols-2 gap-2" role="group" aria-label="Role">
+            {(['candidate', 'interviewer'] as Role[]).map((r) => (
+              <button
+                key={r}
+                type="button"
+                onClick={() => setRole(r)}
+                aria-pressed={role === r}
+                className={`rounded-lg border px-3 py-2.5 text-sm font-medium transition ${
+                  role === r
+                    ? 'border-emerald-400 bg-emerald-400/10 text-emerald-300'
+                    : 'border-slate-700 bg-slate-900 text-slate-400 hover:border-slate-500'
+                }`}
+              >
+                {r === 'candidate' ? 'Candidate' : 'Interviewer'}
+              </button>
+            ))}
+          </div>
+        </Field>
+
         <Field label="Name" error={fieldErrors.name}>
           <TextInput
             value={name}
@@ -100,13 +121,6 @@ export default function SignupPage() {
             onChange={(e) => setPassword(e.target.value)}
             aria-invalid={!!fieldErrors.password}
           />
-        </Field>
-
-        <Field label="I'm joining as">
-          <SelectInput value={role} onChange={(e) => setRole(e.target.value as Role)} aria-label="Role">
-            <option value="candidate">Candidate</option>
-            <option value="interviewer">Interviewer</option>
-          </SelectInput>
         </Field>
 
         <PrimaryButton type="submit" loading={submitting}>

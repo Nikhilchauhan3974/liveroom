@@ -19,6 +19,8 @@ export const authRouter = Router();
 // Pipeline order matters and is worth saying out loud:
 //   rate-limit  →  validate  →  authenticate  →  controller
 authRouter.post('/signup', authLimiter, validateBody(signupBody), authController.signup);
+// `/register` is an alias of `/signup` — same handler, same pipeline.
+authRouter.post('/register', authLimiter, validateBody(signupBody), authController.signup);
 authRouter.post('/login', authLimiter, validateBody(loginBody), authController.login);
 
 // Logout is intentionally public: it just clears a cookie we may not

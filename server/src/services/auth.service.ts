@@ -66,10 +66,10 @@ export async function signup(input: SignupInput): Promise<{ user: AuthUser; toke
   return { user: toAuthUser(user), token };
 }
 
-/** Single place that mints JWTs — consistent sub/role claims everywhere. */
+/** Single place that mints JWTs — consistent sub/role/email claims everywhere. */
 function signToken(user: UserDocument): string {
   return jwt.sign(
-    { sub: user._id.toString(), role: user.role },
+    { sub: user._id.toString(), role: user.role, email: user.email },
     env.JWT_SECRET,
     { expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions['expiresIn'] }
   );

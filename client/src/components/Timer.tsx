@@ -53,7 +53,7 @@ export default function Timer({ roomId, isInterviewer }: TimerProps) {
     (next: TimerState) => {
       setTimer(next);
       const socket = getSocket();
-      if (socket.connected) socket.emit('timer-update', { roomId, timer: next });
+      if (socket.connected) socket.emit('timer:update', { roomId, timer: next });
     },
     [roomId]
   );
@@ -93,9 +93,9 @@ export default function Timer({ roomId, isInterviewer }: TimerProps) {
     const onUpdate = (payload: { roomId: string; timer?: TimerState }) => {
       if (payload.roomId === roomId && payload.timer) setTimer(payload.timer);
     };
-    socket.on('timer-update', onUpdate);
+    socket.on('timer:update', onUpdate);
     return () => {
-      socket.off('timer-update', onUpdate);
+      socket.off('timer:update', onUpdate);
     };
   }, [roomId]);
 

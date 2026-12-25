@@ -1,4 +1,0 @@
-Add candidate email to room creation UI
-
-- RoomsPage: optional Candidate email field for interviewers
-- api.ts: roomsApi.create(title, allowedEmails?) accepts optional email list

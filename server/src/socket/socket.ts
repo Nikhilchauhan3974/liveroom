@@ -52,7 +52,11 @@ export function initSocket(io: Server) {
       return next(new Error('unauthorized: invalid token'));
     }
 
-    socket.data.user = { id: payload.sub as string, role: payload.role as UserRole } satisfies AuthPrincipal;
+    socket.data.user = {
+      id: payload.sub as string,
+      role: payload.role as UserRole,
+      email: typeof payload.email === 'string' ? payload.email : '',
+    } satisfies AuthPrincipal;
     next();
   });
 

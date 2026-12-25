@@ -18,6 +18,7 @@ import { notFoundHandler } from './middlewares/notFound.middleware';
 import { initSocket } from './socket/socket';
 import { initRoomSocket } from './socket/roomSocket';
 import { initYjsSocket } from './socket/yjsSocket';
+import { setSocketBus } from './socketBus';
 
 export function createApp(): { app: Express; server: http.Server; io: Server } {
   const app = express();
@@ -78,6 +79,7 @@ export function createApp(): { app: Express; server: http.Server; io: Server } {
   initSocket(io);
   initRoomSocket(io);
   initYjsSocket(io);
+  setSocketBus(io); // services can now fan out room events (request-start, …)
 
   return { app, server, io };
 }

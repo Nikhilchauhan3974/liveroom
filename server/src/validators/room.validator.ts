@@ -66,6 +66,26 @@ export const messagesQuery = z.object({
   before: z.coerce.date('before must be a valid date').optional(),
 });
 
+/** POST /api/rooms/join body — join by invite code. */
+export const joinBody = z.object({
+  inviteCode: z
+    .string('Invite code is required')
+    .trim()
+    .min(4, 'Invite code too short')
+    .max(24, 'Invite code too long')
+    .transform((s) => s.toUpperCase()),
+});
+
+/** PUT /api/rooms/:id/rating body. */
+export const ratingBody = z.object({
+  rating: z.coerce.number().int('Rating must be an integer').min(1, 'Rating is 1–5').max(5, 'Rating is 1–5'),
+});
+
+/** PATCH /api/rooms/:id/language body. */
+export const languageBody = z.object({
+  language: z.enum(['javascript', 'typescript', 'python', 'java', 'cpp', 'c'], 'Unsupported language'),
+});
+
 /** POST /api/rooms/:id/request-start body (candidate → interviewer) */
 export const requestStartBody = z.object({
   candidateId: z.string().uuid('Invalid candidate ID').optional(),
@@ -83,4 +103,7 @@ export type StatusBody = z.infer<typeof statusBody>;
 export type NotesBody = z.infer<typeof notesBody>;
 export type MessageBody = z.infer<typeof messageBody>;
 export type MessagesQuery = z.infer<typeof messagesQuery>;
+export type JoinBody = z.infer<typeof joinBody>;
+export type RatingBody = z.infer<typeof ratingBody>;
+export type LanguageBody = z.infer<typeof languageBody>;
 export type ListMyRoomsQuery = z.infer<typeof listMyRoomsQuery>;
