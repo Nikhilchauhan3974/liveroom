@@ -59,9 +59,10 @@ ${transcript}
       });
 
       res.on('end', () => {
-        if (res.statusCode >= 400) {
+        const status = res.statusCode ?? 500;
+        if (status >= 400) {
           console.error(
-            `Gemini API error: status ${res.statusCode}, body: ${data}`
+            `Gemini API error: status ${status}, body: ${data}`
           );
           resolve(null);
           return;
@@ -111,9 +112,9 @@ export async function getRoomTranscript(
     .lean();
 
   const transcriptLines = messages
-    .filter((msg) => msg.text && msg.text.trim())
+    .filter((msg: any) => msg.text && msg.text.trim())
     .map(
-      (msg) => `[${new Date(msg.createdAt).toLocaleTimeString()}] ${
+      (msg: any) => `[${new Date(msg.createdAt).toLocaleTimeString()}] ${
         msg.senderName || 'Unknown'
       }: ${msg.text}`
     );
@@ -154,7 +155,7 @@ export async function createAISummary(
   // Save summary as notes if generated
   let saved = false;
   if (summary && summary !== 'No transcript available for summary generation.') {
-    await setNotes(roomId, userId, summary, userEmail);
+    await Room.findByIdAndUpdate(roomId, { notes: summary }, { new: true });
     saved = true;
   }
 

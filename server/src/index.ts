@@ -1,5 +1,5 @@
 import { createApp } from './app';
-import { connectDB, initSupabase, supabase } from './db';
+import { initSupabase, connectDB, supabase } from './db';
 import { env } from './config/env';
 
 /**
@@ -12,13 +12,13 @@ import { env } from './config/env';
  */
 async function main() {
   // Initialize Supabase and create tables on first startup
-  await initSupabase().catch((err) => {
-    console.error('❌ Supabase initialization failed:', err.message);
+  await initSupabase().catch((err: unknown) => {
+    console.error('❌ Supabase initialization failed:', err instanceof Error ? err.message : err);
   });
 
-  connectDB().catch((err) => {
+  connectDB().catch((err: unknown) => {
     // The driver keeps retrying in the background; surface the first failure.
-    console.error('⚠️ Initial Mongo connect failed, retrying in background:', err.message);
+    console.error('⚠️ Initial Mongo connect failed, retrying in background:', err instanceof Error ? err.message : err);
   });
 
   const { server } = createApp();

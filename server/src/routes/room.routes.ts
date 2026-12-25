@@ -33,8 +33,7 @@ import {
   messagesQuery,
   joinBody,
   ratingBody,
-  languageBody,
-  summaryParam
+  languageBody
 } from '../validators/room.validator';
 import { makeLimiter } from '../middlewares/rateLimit.middleware';
 
