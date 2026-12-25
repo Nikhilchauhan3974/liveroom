@@ -73,7 +73,14 @@ export async function joinByInviteCode(req: Request, res: Response, next: NextFu
     );
     res.json({ room });
   } catch (err) {
-    next(err);
+    console.error(`joinByInviteCode error: ${err instanceof Error ? err.message : err}`);
+    if (err.message === 'Room not found') {
+      return res.status(404).json({ message: 'Room not found' });
+    }
+    if (err.message === 'This room is no longer accepting participants') {
+      return res.status(403).json({ message: err.message });
+    }
+    return res.status(400).json({ message: err.message });
   }
 }
 

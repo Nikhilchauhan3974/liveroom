@@ -222,13 +222,16 @@ export async function joinByInviteCode(inviteCode: string, userId: string, userE
 
   const already = room.participants?.includes(userId);
   if (!already) {
-    const updatedParticipants = [...room.participants, userId];
+    const updatedParticipants = [...(room.participants ?? []), userId];
     const { error } = await supabase
       .from('rooms')
       .update({ participants: updatedParticipants })
       .eq('id', room.id);
 
-    if (error) throw new Error(`Supabase update participants error: ${error.message}`);
+    if (error) {
+      console.error(`Supabase update participants error: ${error.message}`);
+      throw new Error(`Supabase update participants error: ${error.message}`);
+    }
   }
 
   if (!room.candidateId) {
@@ -237,7 +240,10 @@ export async function joinByInviteCode(inviteCode: string, userId: string, userE
       .update({ candidate_id: userId })
       .eq('id', room.id);
 
-    if (error) throw new Error(`Supabase update candidate_id error: ${error.message}`);
+    if (error) {
+      console.error(`Supabase update candidate_id error: ${error.message}`);
+      throw new Error(`Supabase update candidate_id error: ${error.message}`);
+    }
   }
 
   const updated = await findByIdForAuth(room.id);
