@@ -1,9 +1,43 @@
-import { Types } from 'mongoose';
-import { Room, type RoomDocument, type RoomStatus, type TimerDocument } from '../models/room.model';
-import { MessageModel } from '../models/message.model';
-import { User } from '../models/user.model';
+/**
+ * Room service — Supabase PostgreSQL queries.
+ * All DB operations use the initialized `supabase` client from `src/db.ts`.
+ */
+import { supabase } from '../db';
 import { AppError } from '../utils/appError';
+import type { Room } from '../models/room.model';
 import { getSocketBus } from '../socketBus';
+
+/** Mapper: converts raw Supabase DB row (snake_case) to application Room model (camelCase). */
+export function mapRoomSupabaseToTs(row: any): Room {
+  return {
+    id: String(row.id),
+    title: row.title,
+    purpose: row.purpose ?? undefined,
+    scheduledAt: row.scheduled_at ? new Date(row.scheduled_at).toISOString() : new Date().toISOString(),
+    durationMinutes: row.duration_minutes ?? 60,
+    eligibility: typeof row.eligibility === 'object' && row.eligibility !== null
+      ? row.eligibility
+      : { camera: true, audio: true, screenShare: true },
+    allowedEmails: Array.isArray(row.allowed_emails) ? row.allowed_emails : [],
+    ownerId: String(row.owner_id ?? row.interviewer_id ?? ''),
+    interviewerId: String(row.owner_id ?? row.interviewer_id ?? ''),
+    candidateId: row.candidate_id ? String(row.candidate_id) : undefined,
+    participants: Array.isArray(row.participants) ? row.participants.map(String) : [],
+    startRequestedByCandidate: Boolean(row.start_requested_by_candidate),
+    status: row.status ?? 'pending',
+    code: row.code ?? undefined,
+    language: row.language ?? 'javascript',
+    notes: row.notes ?? undefined,
+    rating: row.rating ?? undefined,
+    timer: {
+      isRunning: Boolean(row.timer_is_running),
+      startedAt: row.timer_started_at ? new Date(row.timer_started_at).toISOString() : null,
+      pausedMs: Number(row.timer_paused_ms ?? 0),
+    },
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
 
 /** Generate a short, URL-safe invite code. */
 function generateInviteCode(): string {
@@ -12,100 +46,35 @@ function generateInviteCode(): string {
   return `${ts}${rand}`;
 }
 
-/** Timer state helper. New documents use the nested `timer` subdocument;
- * pre-existing production documents still carry the flat
- * `timerStartedAt`/`timerPausedMs` fields — migrated on first write.
- */
-function timerState(room: RoomDocument): { isRunning: boolean; startedAt: string | null; pausedMs: number } {
-  const t: TimerDocument | undefined = room.timer;
-  if (t && t.isRunning !== undefined) {
-    return {
-      isRunning: t.isRunning,
-      startedAt: t.startedAt ? new Date(t.startedAt).toISOString() : null,
-      pausedMs: t.pausedMs ?? 0,
-    };
-  }
-  return {
-    isRunning: room.timerStartedAt != null,
-    startedAt: room.timerStartedAt ? room.timerStartedAt.toISOString() : null,
-    pausedMs: room.timerPausedMs ?? 0,
-  };
+/** Timer state helper. */
+function timerState(isRunning: boolean, startedAt: string | null, pausedMs: number) {
+  return { isRunning, startedAt, pausedMs };
 }
 
-function normalizeTimer(room: RoomDocument): TimerDocument {
-  const t: TimerDocument | undefined = room.timer as TimerDocument;
-  if (t && t.isRunning !== undefined) {
-    return {
-      isRunning: t.isRunning,
-      startedAt: t.startedAt ? new Date(t.startedAt) : room.timerStartedAt ? new Date(room.timerStartedAt) : undefined,
-      pausedMs: t.pausedMs ?? 0,
-    };
-  }
-  return {
-    isRunning: room.timerStartedAt != null,
-    startedAt: room.timerStartedAt ? new Date(room.timerStartedAt) : undefined,
-    pausedMs: room.timerPausedMs ?? 0,
-  };
-}
-
-/** Safely extract string ID, handling: string, ObjectId instance,
- * populated { _id }, plain { id }, null/undefined. Never throws BSONError.
- */
-function safeStringId(val: unknown): string {
-  if (typeof val === 'string') return val;
-  if (val && typeof val === 'object' && '_id' in val && val._id != null) {
-    const id = String((val as { _id: unknown })._id);
-    if (/^[0-9a-fA-F]{24}$/.test(id)) return id;
-  }
-  return String(val ?? '');
-}
-
-function userIdsMatch(a: string, b: string): boolean {
-  const astr = safeStringId(a);
-  const bstr = safeStringId(b);
-
-  if (astr === bstr) return true;
-
-  // Try ObjectId comparison only if both look like 24-char hex strings
-  if (/^[0-9a-fA-F]{24}$/.test(astr) && /^[0-9a-fA-F]{24}$/.test(bstr)) {
-    try {
-      return new Types.ObjectId(astr).equals(new Types.ObjectId(bstr));
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-
-/** Check if user can participate in a room: */
-function userCanParticipate(room: RoomDocument, userId: string, userEmail?: string): boolean {
-  if (userIdsMatch(String(room.interviewerId), userId)) return true;
+/** Check if user can participate in a room. */
+function userCanParticipate(
+  room: { interviewerId: string; participants: string[]; candidateId?: string; allowedEmails: string[] },
+  userId: string,
+  userEmail?: string
+): boolean {
+  if (room.interviewerId === userId) return true;
 
   const parts = room.participants ?? [];
-  for (const p of parts) {
-    if (userIdsMatch(String(p), userId)) return true;
-  }
+  if (parts.includes(userId)) return true;
 
-  const candidateId = room.candidateId;
-  if (candidateId && userIdsMatch(String(candidateId), userId)) return true;
+  if (room.candidateId && room.candidateId === userId) return true;
 
   const allowedEmails = room.allowedEmails || [];
   const lower = userEmail?.toLowerCase();
-  if (lower && allowedEmails.some((e) => e.toLowerCase() === lower)) return true;
+  if (lower && allowedEmails.some((e: string) => e.toLowerCase() === lower)) return true;
 
   return false;
 }
 
 /** Central participation check — used by chat endpoints and socket events. */
-export function assertParticipant(room: RoomDocument, userId: string, userEmail?: string): void {
-  if (!userCanParticipate(room, userId, userEmail)) {
-    console.debug(
-      'assertParticipant: DENIED — room._id=%s interviewerId=%s userId=%s userEmail=%s',
-      room._id,
-      String(room.interviewerId),
-      userId,
-      userEmail
-    );
+export function assertParticipant(room: any, userId: string, userEmail?: string): void {
+  const mapped = 'ownerId' in room ? room : mapRoomSupabaseToTs(room);
+  if (!userCanParticipate(mapped, userId, userEmail)) {
     throw AppError.forbidden('You are not a participant in this room');
   }
 }
@@ -120,235 +89,335 @@ export async function createRoom(
   eligibility: { camera?: boolean; audio?: boolean; screenShare?: boolean },
   allowedEmails: string[],
   inviteCode?: string
-): Promise<RoomDocument> {
-  const uid = new Types.ObjectId(interviewerId);
-  const room = await Room.create({
-    title,
-    purpose,
-    interviewerId: uid,
-    ownerId: uid,
-    scheduledAt: new Date(scheduledAt),
-    durationMinutes: durationMinutes ?? 60,
-    eligibility: eligibility
-      ? {
-          camera: eligibility.camera ?? true,
-          audio: eligibility.audio ?? true,
-          screenShare: eligibility.screenShare ?? true,
-        }
-      : { camera: true, audio: true, screenShare: true },
-    allowedEmails: (allowedEmails ?? []).map((e: string) => e.toLowerCase()),
-    participants: [uid],
-    startRequestedByCandidate: false,
-    language: 'javascript',
-    inviteCode: inviteCode ?? generateInviteCode(),
-    status: 'pending',
-    timer: { isRunning: false, pausedMs: 0 },
-  });
-  return room;
+): Promise<Room> {
+  const code = inviteCode ?? generateInviteCode();
+
+  const { data, error } = await supabase
+    .from('rooms')
+    .insert({
+      title,
+      purpose,
+      scheduled_at: scheduledAt,
+      duration_minutes: durationMinutes ?? 60,
+      eligibility: {
+        camera: eligibility?.camera ?? true,
+        audio: eligibility?.audio ?? true,
+        screenShare: eligibility?.screenShare ?? true,
+      },
+      owner_id: interviewerId,
+      allowed_emails: allowedEmails?.map((e: string) => e.toLowerCase()) ?? [],
+      participants: [interviewerId],
+      start_requested_by_candidate: false,
+      language: 'javascript',
+      invite_code: code.toUpperCase(),
+      status: 'pending',
+      timer_is_running: false,
+      timer_started_at: null,
+      timer_paused_ms: 0,
+    })
+    .select()
+    .single();
+
+  if (error) throw new Error(`Supabase create room error: ${error.message}`);
+  if (!data) throw new Error('Room creation returned no data');
+
+  return mapRoomSupabaseToTs(data);
 }
 
-/** Public lookup by invite code — the invite code is the room's password. */
-export async function findByInviteCode(inviteCode: string): Promise<RoomDocument | null> {
-  return Room.findOne({ inviteCode: inviteCode.toUpperCase().trim() })
-    .populate('interviewerId', 'name email')
-    .populate('candidateId', 'name email');
+/** Public lookup by invite code. */
+export async function findByInviteCode(inviteCode: string): Promise<Room | null> {
+  const { data, error } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('invite_code', inviteCode.toUpperCase().trim())
+    .single();
+
+  if (error && error.code !== 'PGRST116') throw new Error(`Supabase findByInviteCode error: ${error.message}`);
+  if (!data) return null;
+
+  return mapRoomSupabaseToTs(data);
 }
 
-/**
- * `GET /rooms/me` — one query for everything the user belongs to:
- * owned rooms, rooms where they're a participant, and rooms whose
- * `allowedEmails` list includes their email.
- */
-export async function listMyRooms(userId: string, userEmail?: string): Promise<RoomDocument[]> {
-  const uid = new Types.ObjectId(userId);
-  const or: Record<string, unknown>[] = [{ interviewerId: uid }, { participants: uid }];
-  if (userEmail) {
-    or.push({ allowedEmails: userEmail }, { allowedEmails: userEmail.toLowerCase() });
-  }
-  const rooms = await Room.find({ $or: or })
-    .populate('interviewerId', 'name email')
-    .populate('candidateId', 'name email')
-    .populate('participants', 'name email role')
-    .sort({ scheduledAt: 1 });
+/** `GET /rooms/me` — one query for everything the user belongs to. */
+export async function listMyRooms(userId: string, userEmail?: string): Promise<Room[]> {
+  const { data, error } = await supabase
+    .from('rooms')
+    .select('*');
 
-  // Case-insensitive email match (the query above is case-sensitive).
-  return rooms.filter((room) => userCanParticipate(room, userId, userEmail));
+  if (error) throw new Error(`Supabase listMyRooms error: ${error.message}`);
+  if (!data) return [];
+
+  return data
+    .map(mapRoomSupabaseToTs)
+    .filter((room) => userCanParticipate(room, userId, userEmail));
 }
 
 /** Find room by ID for auth checks. */
-export async function findByIdForAuth(roomId: string): Promise<RoomDocument | null> {
-  return Room.findById(roomId)
-    .populate('interviewerId', 'name email')
-    .populate('candidateId', 'name email')
-    .populate('participants', 'name email role');
+export async function findByIdForAuth(roomId: string): Promise<Room | null> {
+  const { data, error } = await supabase
+    .from('rooms')
+    .select('*')
+    .eq('id', roomId)
+    .single();
+
+  if (error && error.code !== 'PGRST116') throw new Error(`Supabase findByIdForAuth error: ${error.message}`);
+  if (!data) return null;
+
+  return mapRoomSupabaseToTs(data);
 }
 
-/** Join by invite code: claim the candidate seat AND add the user to participants. */
-export async function joinByInviteCode(inviteCode: string, userId: string, userEmail?: string): Promise<RoomDocument> {
-  const room = await Room.findOne({ inviteCode: inviteCode.toUpperCase().trim() });
+/** Join by invite code. */
+export async function joinByInviteCode(inviteCode: string, userId: string, userEmail?: string): Promise<Room> {
+  const room = await findByInviteCode(inviteCode);
   if (!room) throw new Error('Room not found');
   if (room.status === 'completed') throw new Error('This room is no longer accepting participants');
 
-  const uid = new Types.ObjectId(userId);
-  const parts: unknown[] = room.participants ?? [];
-  const already = parts.some((p: unknown) => userIdsMatch(String(p), userId));
-  if (!already) room.participants = [...(parts as Types.ObjectId[]), uid];
-  if (!room.candidateId) room.candidateId = uid;
-  await room.save();
+  const already = room.participants?.includes(userId);
+  if (!already) {
+    const updatedParticipants = [...room.participants, userId];
+    const { error } = await supabase
+      .from('rooms')
+      .update({ participants: updatedParticipants })
+      .eq('id', room.id);
 
-  const populated = await findByIdForAuth(String(room._id));
-  if (!populated) throw new Error('Room not found');
-  assertParticipant(populated, userId, userEmail);
-  return populated;
+    if (error) throw new Error(`Supabase update participants error: ${error.message}`);
+  }
+
+  if (!room.candidateId) {
+    const { error } = await supabase
+      .from('rooms')
+      .update({ candidate_id: userId })
+      .eq('id', room.id);
+
+    if (error) throw new Error(`Supabase update candidate_id error: ${error.message}`);
+  }
+
+  const updated = await findByIdForAuth(room.id);
+  if (!updated) throw new Error('Room not found');
+  assertParticipant(updated, userId, userEmail);
+  return updated;
 }
 
-/** Legacy `POST /:roomId/join` — claim the seat by room ID. */
-export async function joinRoom(roomId: string, userId: string, userEmail?: string): Promise<RoomDocument> {
-  const room = await Room.findById(roomId);
+/** Legacy `POST /:roomId/join`. */
+export async function joinRoom(roomId: string, userId: string, userEmail?: string): Promise<Room> {
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   if (room.status === 'completed') throw new Error('This room is no longer accepting participants');
 
-  const uid = new Types.ObjectId(userId);
-  const parts: unknown[] = room.participants ?? [];
-  const already = parts.some((p: unknown) => userIdsMatch(String(p), userId));
-  if (!already) room.participants = [...(parts as Types.ObjectId[]), uid];
-  if (!room.candidateId) room.candidateId = uid;
-  await room.save();
+  const already = room.participants?.includes(userId);
+  if (!already) {
+    const { error } = await supabase
+      .from('rooms')
+      .update({ participants: [...room.participants, userId] })
+      .eq('id', room.id);
 
-  const populated = await findByIdForAuth(roomId);
-  if (!populated) throw new Error('Room not found');
-  assertParticipant(populated, userId, userEmail);
-  return populated;
+    if (error) throw new Error(`Supabase update participants error: ${error.message}`);
+  }
+
+  if (!room.candidateId) {
+    const { error } = await supabase
+      .from('rooms')
+      .update({ candidate_id: userId })
+      .eq('id', room.id);
+
+    if (error) throw new Error(`Supabase update candidate_id error: ${error.message}`);
+  }
+
+  const updated = await findByIdForAuth(roomId);
+  if (!updated) throw new Error('Room not found');
+  assertParticipant(updated, userId, userEmail);
+  return updated;
 }
 
-/** Update room status (participants only; the interviewer can always). */
+/** Update room status. */
 export async function updateStatus(
   roomId: string,
   userId: string,
-  status: RoomStatus,
+  status: string,
   userEmail?: string
-): Promise<RoomDocument> {
-  const room = await Room.findById(roomId);
+): Promise<Room> {
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
+
   if (!userCanParticipate(room, userId, userEmail)) {
     throw new Error('Only a participant can change room status');
   }
-  room.status = status;
-  if (status === 'live') room.startRequestedByCandidate = false;
-  await room.save();
-  return room;
+
+  const { data, error } = await supabase
+    .from('rooms')
+    .update({ status })
+    .eq('id', roomId)
+    .select()
+    .single();
+
+  if (error) throw new Error(`Supabase update status error: ${error.message}`);
+  if (!data) throw new Error('Room update returned no data');
+
+  return mapRoomSupabaseToTs(data);
 }
 
-/** Private notes. `notes` is `select: false`, so a plain findById would
- * omit it even after a bug; we explicitly opt back in with '+notes'.
- */
+/** Private notes. */
 export async function setNotes(
   roomId: string,
   userId: string,
   notes: string,
   userEmail?: string
-): Promise<RoomDocument> {
-  const room = await Room.findById(roomId).select('+notes');
+): Promise<Room> {
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
+
   if (!userCanParticipate(room, userId, userEmail)) throw new Error('You are not a participant in this room');
-  room.notes = notes;
-  await room.save();
-  // Return WITHOUT notes to keep the response shape identical for the UI.
-  const clean = await Room.findById(roomId);
-  if (!clean) throw new Error('Room not found');
-  return clean;
+
+  const { data, error } = await supabase
+    .from('rooms')
+    .update({ notes })
+    .eq('id', roomId)
+    .select()
+    .single();
+
+  if (error) throw new Error(`Supabase set notes error: ${error.message}`);
+  if (!data) throw new Error('Room update returned no data');
+
+  return mapRoomSupabaseToTs(data);
 }
 
 export async function getNotes(roomId: string, userId: string, userEmail?: string): Promise<string> {
-  const room = await Room.findById(roomId).select('+notes');
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
+
   if (!userCanParticipate(room, userId, userEmail)) throw new Error('You are not a participant in this room');
+
   return room.notes ?? '';
 }
 
-/** Get timer state (read-only). */
+/** Get timer state. */
 export async function getTimer(
   roomId: string,
   userId: string,
   userEmail?: string
 ): Promise<{ isRunning: boolean; startedAt: string | null; pausedMs: number }> {
-  const room = await Room.findById(roomId);
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
-  return timerState(room);
+
+  return timerState(
+    room.timer.isRunning,
+    room.timer.startedAt,
+    room.timer.pausedMs
+  );
 }
 
-/** Only the interviewer controls the timer. Start is idempotent. */
+/** Start timer. */
 export async function startTimer(
   roomId: string,
   userId: string,
   userEmail?: string
 ): Promise<{ isRunning: boolean; startedAt: string | null; pausedMs: number }> {
-  const room = await Room.findById(roomId);
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
-  if (!userIdsMatch(String(room.interviewerId), userId)) {
+  if (room.interviewerId !== userId) {
     throw new Error('Only the interviewer can control the timer');
   }
-  const t = normalizeTimer(room);
-  if (!t.isRunning) {
-    room.timer = { isRunning: true, startedAt: new Date(), pausedMs: t.pausedMs };
-    await room.save();
+
+  let startedAt = room.timer.startedAt;
+  let pausedMs = room.timer.pausedMs;
+
+  if (!room.timer.isRunning) {
+    startedAt = new Date().toISOString();
+    pausedMs = 0;
   }
-  return timerState(room);
+
+  const { error } = await supabase
+    .from('rooms')
+    .update({ 
+      timer_is_running: true,
+      timer_started_at: startedAt,
+      timer_paused_ms: pausedMs
+    })
+    .eq('id', roomId);
+
+  if (error) throw new Error(`Supabase update timer error: ${error.message}`);
+
+  return timerState(true, startedAt, pausedMs);
 }
 
-/** Stop accumulates the current segment into pausedMs and clears startedAt. */
+/** Stop timer. */
 export async function stopTimer(
   roomId: string,
   userId: string,
   userEmail?: string
 ): Promise<{ isRunning: boolean; startedAt: string | null; pausedMs: number }> {
-  const room = await Room.findById(roomId);
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
-  const t = normalizeTimer(room);
-  if (userIdsMatch(String(room.interviewerId), userId) && t.isRunning && t.startedAt) {
-    room.timer = {
-      isRunning: false,
-      startedAt: undefined,
-      pausedMs: t.pausedMs + (Date.now() - t.startedAt.getTime()),
-    };
-    await room.save();
+  if (room.interviewerId !== userId) {
+    throw new Error('Only the interviewer can control the timer');
   }
-  return timerState(room);
+
+  let pausedMs = room.timer.pausedMs;
+  let startedAt: string | null = room.timer.startedAt;
+
+  if (room.timer.isRunning && room.timer.startedAt) {
+    const startDate = new Date(room.timer.startedAt);
+    const elapsed = Date.now() - startDate.getTime();
+    pausedMs = pausedMs + Math.floor(elapsed / 1000);
+    startedAt = null;
+  }
+
+  const { error } = await supabase
+    .from('rooms')
+    .update({ 
+      timer_is_running: false,
+      timer_started_at: startedAt,
+      timer_paused_ms: pausedMs
+    })
+    .eq('id', roomId);
+
+  if (error) throw new Error(`Supabase stop timer error: ${error.message}`);
+
+  return timerState(false, startedAt, pausedMs);
 }
 
-/** Reset clears everything — back to 00:00:00, stopped. */
+/** Reset timer. */
 export async function resetTimer(
   roomId: string,
   userId: string,
   userEmail?: string
 ): Promise<{ isRunning: boolean; startedAt: string | null; pausedMs: number }> {
-  const room = await Room.findById(roomId);
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
-  if (!userIdsMatch(String(room.interviewerId), userId)) {
+  if (room.interviewerId !== userId) {
     throw new Error('Only the interviewer can control the timer');
   }
-  room.timer = { isRunning: false, startedAt: undefined, pausedMs: 0 };
-  await room.save();
-  return timerState(room);
+
+  const { error } = await supabase
+    .from('rooms')
+    .update({ 
+      timer_is_running: false,
+      timer_started_at: null,
+      timer_paused_ms: 0
+    })
+    .eq('id', roomId);
+
+  if (error) throw new Error(`Supabase reset timer error: ${error.message}`);
+
+  return timerState(false, null, 0);
 }
 
-/** Private interviewer rating (1-5). Like notes, it is interviewer-only and
- * must never be returned to the candidate.
- */
+/** Private interviewer rating. */
 export async function getRating(
   roomId: string,
   userId: string,
   userEmail?: string
 ): Promise<number | undefined> {
-  const room = await Room.findById(roomId);
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
-  if (!userIdsMatch(String(room.interviewerId), userId)) {
+  if (room.interviewerId !== userId) {
     throw new Error('Only the interviewer can view rating');
   }
+
   return room.rating;
 }
 
@@ -357,91 +426,157 @@ export async function setRating(
   userId: string,
   rating: number,
   userEmail?: string
-): Promise<RoomDocument> {
-  const room = await Room.findById(roomId);
+): Promise<Room> {
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
-  if (!userIdsMatch(String(room.interviewerId), userId)) {
+  if (room.interviewerId !== userId) {
     throw new Error('Only the interviewer can set rating');
   }
-  room.rating = rating;
-  await room.save();
-  return room;
+
+  const { data, error } = await supabase
+    .from('rooms')
+    .update({ rating })
+    .eq('id', roomId)
+    .select()
+    .single();
+
+  if (error) throw new Error(`Supabase set rating error: ${error.message}`);
+  if (!data) throw new Error('Room update returned no data');
+
+  return mapRoomSupabaseToTs(data);
 }
 
-/** Switch the shared editor language and persist it on the room. */
+/** Switch language. */
 export async function setLanguage(
   roomId: string,
   userId: string,
   language: string,
   userEmail?: string
-): Promise<RoomDocument> {
-  const room = await Room.findById(roomId);
+): Promise<Room> {
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
-  room.language = language;
-  await room.save();
-  return room;
+
+  const { data, error } = await supabase
+    .from('rooms')
+    .update({ language })
+    .eq('id', roomId)
+    .select()
+    .single();
+
+  if (error) throw new Error(`Supabase set language error: ${error.message}`);
+  if (!data) throw new Error('Room update returned no data');
+
+  return mapRoomSupabaseToTs(data);
 }
 
-/** Candidate requests to start the interview — flags the room and pings the room over Socket.IO. */
+/** Candidate requests to start the interview. */
 export async function requestStart(
   roomId: string,
   userId: string,
   userEmail?: string
-): Promise<RoomDocument> {
-  const room = await Room.findById(roomId);
+): Promise<Room> {
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   if (!userCanParticipate(room, userId, userEmail)) throw new Error('Not a participant');
-  if (userIdsMatch(String(room.interviewerId), userId)) {
+  if (room.interviewerId === userId) {
     throw new Error('The interviewer cannot request start');
   }
 
-  room.startRequestedByCandidate = true;
-  await room.save();
+  const { data, error } = await supabase
+    .from('rooms')
+    .update({ start_requested_by_candidate: true })
+    .eq('id', roomId)
+    .select()
+    .single();
 
-  // Live notification to anyone already in the room (interviewer dashboard, room view).
-  getSocketBus()?.to(roomId).emit('room:start-requested', { roomId: String(room._id) });
+  if (error) throw new Error(`Supabase request start error: ${error.message}`);
+  if (!data) throw new Error('Room update returned no data');
 
-  const populated = await findByIdForAuth(String(room._id));
+  const populated = await findByIdForAuth(roomId);
   if (!populated) throw new Error('Room not found');
   return populated;
 }
 
-/** Get chat history with pagination. */
+/** Get chat messages. */
 export async function getMessages(
   roomId: string,
   userId: string,
   limit: number,
   before?: Date
 ) {
-  const room = await Room.findById(roomId);
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   assertParticipant(room, userId);
-  const query: Record<string, unknown> = { roomId };
-  if (before) query.createdAt = { $lt: before };
-  return MessageModel.find(query)
-    .sort({ createdAt: -1 })
-    .limit(limit)
-    .lean();
+
+  let query = supabase
+    .from('messages')
+    .select('*')
+    .eq('room_id', roomId)
+    .order('created_at', { ascending: false })
+    .limit(limit);
+
+  if (before) {
+    query = query.lt('created_at', before.toISOString());
+  }
+
+  const { data, error } = await query;
+
+  if (error) throw new Error(`Supabase get messages error: ${error.message}`);
+  if (!data) return [];
+
+  return data.map((m: any) => ({
+    id: String(m.id),
+    roomId: String(m.room_id),
+    senderId: String(m.sender_id),
+    senderName: m.sender_name,
+    senderRole: m.sender_role,
+    text: m.text,
+    createdAt: m.created_at,
+  }));
 }
 
-/** Add a chat message (sender name/role denormalized at write time). */
+/** Add a chat message. */
 export async function addMessage(
   roomId: string,
   senderId: string,
   text: string,
   senderRole?: string
 ) {
-  const room = await Room.findById(roomId);
+  const room = await findByIdForAuth(roomId);
   if (!room) throw new Error('Room not found');
   assertParticipant(room, senderId);
-  const sender = await User.findById(senderId).select('name role').lean();
-  const message = await MessageModel.create({
-    roomId,
-    senderId,
-    text,
-    senderName: sender?.name,
-    senderRole: senderRole ?? sender?.role,
-  });
-  return message;
+
+  const { data: user, error: userError } = await supabase
+    .from('users')
+    .select('name, role')
+    .eq('id', senderId)
+    .single();
+
+  if (userError) throw new Error(`Supabase get user error: ${userError.message}`);
+
+  const { data, error } = await supabase
+    .from('messages')
+    .insert({
+      room_id: roomId,
+      sender_id: senderId,
+      sender_name: user?.name,
+      sender_role: senderRole ?? user?.role,
+      text,
+    })
+    .select()
+    .single();
+
+  if (error) throw new Error(`Supabase add message error: ${error.message}`);
+  if (!data) throw new Error('Message creation returned no data');
+
+  return {
+    id: String(data.id),
+    roomId: String(data.room_id),
+    senderId: String(data.sender_id),
+    senderName: data.sender_name,
+    senderRole: data.sender_role,
+    text: data.text,
+    createdAt: data.created_at,
+  };
 }

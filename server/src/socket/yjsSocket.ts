@@ -1,5 +1,7 @@
-import type { Server, Socket } from 'socket.io';
+import type { Server } from 'socket.io';
 import * as Y from 'yjs';
+import { supabase } from '../db';
+import { persistYDocument, loadYDocument } from '../services/yjs.service';
 
 /**
  * Normalize a Socket.IO binary payload to a Uint8Array.
@@ -13,9 +15,6 @@ function toUint8Array(v: unknown): Uint8Array | null {
   if (v instanceof ArrayBuffer) return new Uint8Array(v);
   return null;
 }
-import { Room } from '../models/room.model';
-import { assertParticipant } from '../services/room.service';
-import { persistYDocument, loadYDocument } from '../services/yjs.service';
 
 /**
  * Yjs server relay — the CRDT half of the collaborative editor.
@@ -31,23 +30,20 @@ import { persistYDocument, loadYDocument } from '../services/yjs.service';
  *   awareness-update  cursor/selection → forward to peers (never persisted)
  *
  * Document storage: one in-memory Y.Doc per room while it's live. When
- * the last editor leaves we flush the full state to MongoDB (YDocument)
- * and drop it; the next editor loads it back on join. That split is what
- * makes reconnection work — a rejoined client resyncs via state vectors,
- * and an isolated room still recovers its code from Mongo.
+ * the last editor leaves we flush the full state to Supabase (rooms table)
+ * and drop it; the next editor loads it back on join.
  */
-
 export function initYjsSocket(io: Server) {
   // roomId → shared Y.Doc (single source of truth while the room is live)
   const docs = new Map<string, Y.Doc>();
 
-  /** Get-or-create the shared doc for a room, hydrated from Mongo on first use. */
+  /** Get-or-create the shared doc for a room, hydrated from Supabase on first use. */
   async function getDoc(roomId: string): Promise<Y.Doc> {
     let doc = docs.get(roomId);
     if (doc) return doc;
     doc = new Y.Doc();
     docs.set(roomId, doc);
-    await loadYDocument(roomId, doc); // applyUpdate from Mongo if state exists
+    await loadYDocument(roomId, doc);
     return doc;
   }
 
@@ -57,18 +53,29 @@ export function initYjsSocket(io: Server) {
   }
 
   io.on('connection', (socket) => {
-    // --- sync-step-1: one-shot handshake. Client sends its state vector;
-    // we reply with only the updates IT is missing (encodeStateAsUpdate
-    // with the vector as filter). Not broadcast — only the asker needs it.
+    // --- sync-step-1: one-shot handshake.
     socket.on(
       'sync-step-1',
       async (rawVector: unknown, reply: (u: Uint8Array) => void) => {
         const roomId = roomOf(socket);
         if (!roomId) return;
         try {
-          const room = await Room.findById(roomId);
-          if (!room) return;
-          assertParticipant(room, socket.data.user!.id, socket.data.user!.email);
+          const { data: room, error } = await supabase
+            .from('rooms')
+            .select('id, owner_id, candidate_id, participants')
+            .eq('id', roomId)
+            .single();
+
+          if (error || !room) return;
+
+          const userId = socket.data?.user?.id;
+          const isParticipant =
+            room.owner_id === userId ||
+            room.candidate_id === userId ||
+            (Array.isArray(room.participants) && room.participants.includes(userId));
+
+          if (!isParticipant) return;
+
           const doc = await getDoc(roomId);
           const vector = toUint8Array(rawVector);
           const missing = Y.encodeStateAsUpdate(doc, vector ?? undefined);
@@ -79,8 +86,7 @@ export function initYjsSocket(io: Server) {
       },
     );
 
-    // --- sync-update: CRDT delta from a peer. Apply + forward to the rest
-    // of the room (socket.to excludes the sender).
+    // --- sync-update: CRDT delta from a peer.
     socket.on(
       'sync-update',
       async (rawUpdate: unknown) => {
@@ -92,7 +98,7 @@ export function initYjsSocket(io: Server) {
           if (update && update.byteLength > 0) {
             Y.applyUpdate(doc, update, 'peer');
             socket.to(roomId).emit('sync-update', update);
-            persistYDocument(roomId, doc); // debounced write-through to Mongo
+            persistYDocument(roomId, doc);
           }
         } catch (err) {
           console.error('[yjs] sync-update error:', err);
@@ -101,25 +107,21 @@ export function initYjsSocket(io: Server) {
     );
 
     // --- awareness-update: who's here, where their cursor/selection is.
-    // Pure relay — awareness is not document state, so it's never persisted.
-    // A reconnected user starts with clean cursors but the SAME code.
     socket.on('awareness-update', (payload: { update: Uint8Array; states: number[] }) => {
       const roomId = roomOf(socket);
       if (!roomId) return;
       socket.to(roomId).emit('awareness-update', payload);
     });
 
-    // Cleanup: when the socket dies (tab close, network drop, crash), if
-    // this was the last editor in the room, flush the doc to Mongo and
-    // release the in-memory copy.
+    // Cleanup: when the socket disconnects
     socket.on('disconnect', async (reason) => {
       const roomId = roomOf(socket);
       if (!roomId) return;
-      // Is any OTHER socket still editing this room? A socket is "editing"
-      // when it has declared a room via data.room (set by 'join-room').
+
       const stillEditing = Array.from(io.sockets.sockets.values())
         .filter((s) => s.id !== socket.id && (s.data as Record<string, unknown>)?.room === roomId)
         .length > 0;
+
       if (!stillEditing) {
         const doc = docs.get(roomId);
         if (doc) {

@@ -1,18 +1,40 @@
-import mongoose, { Schema, Document, Types } from 'mongoose';
+// Supabase PostgreSQL schema for LiveRoom rooms.
+// Tables are auto-created on server boot via initSupabase() in src/db.ts.
+// Run the SQL below in the Supabase SQL editor to create the table manually if needed:
 
-export type RoomStatus = 'pending' | 'upcoming' | 'live' | 'completed';
+/*
+create table if not exists public.rooms (
+  id uuid default gen_random_uuid() primary key,
+  title text not null,
+  purpose text,
+  scheduled_at timestamptz not null,
+  duration_minutes integer not null default 60,
+  eligibility jsonb not null default '{"camera": true, "audio": true, "screenShare": true}'::jsonb,
+  owner_id uuid references public.users(id) not null,
+  candidate_id uuid references public.users(id),
+  status text not null default 'pending' check (status in ('pending', 'upcoming', 'live', 'completed')),
+  invite_code text unique not null,
+  code text,
+  language text not null default 'javascript',
+  notes text, -- Private interviewer notes (never sent to candidate)
+  rating integer check (rating >= 1 and rating <= 5), -- 1-5 private interviewer rating
+  timer_is_running boolean not null default false,
+  timer_started_at timestamptz,
+  timer_paused_ms integer not null default 0,
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+*/
 
-/** Nested shared-timer subdocument (the live source of truth for the timer). */
-export interface TimerDocument {
-  isRunning: boolean;
-  startedAt?: Date;
-  pausedMs: number;
-}
-
-export interface RoomDocument extends Document {
+/**
+ * TypeScript type matching the Supabase public.rooms row.
+ * NOTE: This file is reference-only. Actual DB queries use `supabase.from('rooms')`.
+ */
+export type Room = {
+  id: string;
   title: string;
-  purpose: string;
-  scheduledAt: Date;
+  purpose?: string;
+  scheduledAt: string; // ISO timestamp
   durationMinutes: number;
   eligibility: {
     camera: boolean;
@@ -20,79 +42,32 @@ export interface RoomDocument extends Document {
     screenShare: boolean;
   };
   allowedEmails: string[];
-  ownerId?: Types.ObjectId; // alias of interviewerId for new documents
-  interviewerId: Types.ObjectId; // the room's owner/creator (an interviewer)
-  candidateId?: Types.ObjectId; // assigned candidate seat
-  participants: Types.ObjectId[]; // everyone who has joined (owner included)
+  ownerId: string; // UUID string referencing users table
+  interviewerId: string; // UUID string referencing users table (alias of ownerId for new docs)
+  candidateId?: string; // UUID string or null
+  participants: string[]; // Array of UUID strings
   startRequestedByCandidate: boolean;
-  code: string; // optional short display code (distinct from the invite secret)
-  inviteCode: string; // Random short string for the URL — the room's secret
-  language: string; // active editor language ('javascript' | 'typescript' | ...)
-  status: RoomStatus;
-  notes?: string; // Private interviewer notes (never sent to candidate)
-  rating?: number; // 1-5 private interviewer rating (never sent to candidate)
-  timer: TimerDocument; // nested live timer state
-  // Legacy flat timer fields (pre-nested migration; read once, then upgraded):
-  timerStartedAt?: Date;
-  timerPausedMs: number;
-  createdAt: Date;
-  updatedAt: Date;
-}
+  status: 'pending' | 'upcoming' | 'live' | 'completed';
+  code?: string;
+  language: string;
+  notes?: string; // Private interviewer notes
+  rating?: number; // 1-5, private to owner
+  timer: {
+    isRunning: boolean;
+    startedAt: string | null;
+    pausedMs: number;
+  };
+  createdAt: string;
+  updatedAt: string;
+};
 
-const timerSchema = new Schema<TimerDocument>(
-  {
-    isRunning: { type: Boolean, default: false },
-    startedAt: { type: Date },
-    pausedMs: { type: Number, default: 0 },
-  },
-  { _id: false }
-);
-
-const roomSchema = new Schema<RoomDocument>(
-  {
-    title: { type: String, required: true, trim: true },
-    purpose: { type: String, required: true, trim: true },
-    scheduledAt: { type: Date, required: true },
-    durationMinutes: { type: Number, default: 60 },
-    eligibility: {
-      camera: { type: Boolean, default: true },
-      audio: { type: Boolean, default: true },
-      screenShare: { type: Boolean, default: true },
-    },
-    allowedEmails: { type: [String], default: [] },
-    interviewerId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
-    ownerId: { type: Schema.Types.ObjectId, ref: 'User', index: true },
-    candidateId: { type: Schema.Types.ObjectId, ref: 'User', index: true },
-    participants: { type: [Schema.Types.ObjectId], ref: 'User', default: [], index: true },
-    startRequestedByCandidate: { type: Boolean, default: false },
-    code: { type: String, default: '' },
-    language: { type: String, default: 'javascript' },
-    status: {
-      type: String,
-      enum: ['pending', 'upcoming', 'live', 'completed'],
-      default: 'pending',
-    },
-    inviteCode: {
-      type: String,
-      required: true,
-      unique: true,
-      index: true,
-    },
-    notes: {
-      type: String,
-      select: false, // Defense in depth: never accidentally include notes in a query
-    },
-    rating: {
-      type: Number,
-      min: 1,
-      max: 5,
-    },
-    timer: { type: timerSchema, default: () => ({ isRunning: false, pausedMs: 0 }) },
-    // Legacy flat fields (kept for existing production documents):
-    timerStartedAt: { type: Date },
-    timerPausedMs: { type: Number, default: 0 },
-  },
-  { timestamps: true }
-);
-
-export const Room = mongoose.model<RoomDocument>('Room', roomSchema);
+/**
+ * Supabase client instance must be initialized first via initSupabase().
+ * All queries below use `supabase.from('rooms')`.
+ *
+ * Key Supabase-specific notes:
+ * - UUIDs are stored as `uuid` type in Postgres; we convert to/from strings in TS.
+ * - JSONB columns (eligibility) are stored/ queried as JSON objects.
+ * - Row Level Security (RLS) must be configured in Supabase dashboard.
+ * - The `initSupabase()` function creates tables via `CREATE TABLE IF NOT EXISTS`.
+ */

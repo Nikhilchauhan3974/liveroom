@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { createAISummary, getRoomTranscript } from '../services/ai-summary.service';
+import { createAISummary } from '../services/ai-summary.service';
 
 /**
  * POST /api/rooms/:roomId/summary

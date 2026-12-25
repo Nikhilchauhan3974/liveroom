@@ -1,28 +1,32 @@
 import * as Y from 'yjs';
-import { YDocument } from '../models/yDocument.model';
+import { supabase } from '../db';
 
 /**
- * Yjs ↔ MongoDB persistence.
+ * Yjs ↔ Supabase persistence.
  *
- * Two jobs:
- *   loadYDocument   — hydrate an in-memory Y.Doc from Mongo when the room
- *                     is (re)opened. Called once per room per server process.
- *   persistYDocument — write the full CRDT state back to Mongo, debounced
- *                     2s, plus a final write when the last editor leaves.
- *
- * Storing the full state (not per-update deltas) is deliberate: Yjs state
- * vectors are cheap, encodeStateAsUpdate(doc) is a few KB for interview-
- * sized code, and "load whole doc on join" is far simpler than a log of
- * updates you'd have to replay in order.
+ * loadYDocument   — loads stored code from Supabase rooms table into Y.Doc.
+ * persistYDocument — saves editor code back to Supabase rooms table (debounced).
  */
 
 const PERSIST_DEBOUNCE_MS = 2_000;
 const timers = new Map<string, NodeJS.Timeout>();
 
 export async function loadYDocument(roomId: string, doc: Y.Doc): Promise<void> {
-  const stored = await YDocument.findOne({ roomId });
-  if (stored && stored.content && stored.content.length > 0) {
-    Y.applyUpdate(doc, stored.content, 'mongo');
+  try {
+    const { data: room, error } = await supabase
+      .from('rooms')
+      .select('code')
+      .eq('id', roomId)
+      .single();
+
+    if (!error && room && room.code) {
+      const ytext = doc.getText('monaco');
+      if (ytext.length === 0) {
+        ytext.insert(0, room.code);
+      }
+    }
+  } catch (err) {
+    console.error(`[yjs] loadYDocument error for ${roomId}:`, err);
   }
 }
 
@@ -31,8 +35,6 @@ export function persistYDocument(
   doc: Y.Doc,
   opts: { final?: boolean } = {}
 ): Promise<void> {
-  // A "final" flush (last user left) skips the debounce: no one is around
-  // to trigger another write, so it has to happen now.
   if (opts.final) {
     const pending = timers.get(roomId);
     if (pending) clearTimeout(pending);
@@ -55,10 +57,13 @@ export function persistYDocument(
 }
 
 async function doPersist(roomId: string, doc: Y.Doc): Promise<void> {
-  const update = Y.encodeStateAsUpdate(doc);
-  await YDocument.updateOne(
-    { roomId },
-    { $set: { content: update } },
-    { upsert: true }
-  );
+  try {
+    const code = doc.getText('monaco').toString();
+    await supabase
+      .from('rooms')
+      .update({ code })
+      .eq('id', roomId);
+  } catch (err) {
+    console.error(`[yjs] doPersist error for ${roomId}:`, err);
+  }
 }

@@ -1,60 +1,43 @@
-import { Schema, model, type HydratedDocument, type Model } from 'mongoose';
-import bcrypt from 'bcryptjs';
+// Supabase PostgreSQL schema for LiveRoom users.
+// Tables are auto-created on server boot via initSupabase() in src/db.ts.
+// Run the SQL below in the Supabase SQL editor to create the table manually if needed:
 
+/*
+create table if not exists public.users (
+  id uuid default gen_random_uuid() primary key,
+  name text not null,
+  email text unique not null check (length(email) > 0),
+  password_hash text not null,
+  role text not null default 'candidate' check (role in ('interviewer', 'candidate')),
+  created_at timestamptz default now(),
+  updated_at timestamptz default now()
+);
+*/
+
+/**
+ * UserRole enum type exported for use across the codebase.
+ * Matches the Supabase `role` column check constraint.
+ */
 export type UserRole = 'interviewer' | 'candidate';
 
-export interface User {
+/**
+ * TypeScript type matching the Supabase public.users row.
+ * NOTE: This file is reference-only. Actual DB queries use `supabase.from('users')`.
+ */
+export type User = {
+  id: string;
   name: string;
   email: string;
-  password: string; // stored as a bcrypt hash, never plain text
-  role: UserRole;
-  createdAt: Date;
-  /** instance methods */
-  comparePassword(plain: string): Promise<boolean>;
-}
-
-/**
- * Mongoose distinguishes between the TypeScript "interface" (what you
- * expect a document to look like) and the "type" (the hydrated document
- * that Mongoose actually hands you, with its extra runtime methods).
- */
-export type UserDocument = HydratedDocument<User>;
-
-const userSchema = new Schema<User, Model<User>>(
-  {
-    name: { type: String, required: true, trim: true, minlength: 2, maxlength: 80 },
-    email: {
-      type: String,
-      required: true,
-      unique: true,
-      lowercase: true,
-      trim: true,
-      index: true,
-    },
-    password: { type: String, required: true, minlength: 8, select: false },
-    role: {
-      type: String,
-      enum: ['interviewer', 'candidate'] as const,
-      default: 'candidate',
-    },
-  },
-  { timestamps: true }
-);
-
-/**
- * `select: false` on `password` means Mongoose will NOT load it in normal
- * queries. The auth routes explicitly `.select('+password')` when they
- * need it. This is defence-in-depth: a leak of query code can't leak hashes.
- */
-
-/** Hash `password` in place before every save. */
-userSchema.pre('save', async function hashPassword() {
-  if (!this.isModified('password')) return;
-  this.password = await bcrypt.hash(this.password, 10);
-});
-
-userSchema.methods.comparePassword = function comparePassword(plain: string) {
-  return bcrypt.compare(plain, this.password);
+  passwordHash: string; // bcrypt hash, never plain text
+  role: 'interviewer' | 'candidate';
+  createdAt: string; // ISO timestamp from Supabase
+  updatedAt: string; // ISO timestamp from Supabase
 };
 
-export const User = model<User>('User', userSchema);
+/**
+ * Supabase client instance must be initialized first via initSupabase().
+ * All queries below use `supabase.from('users')`.
+ *
+ * Auth flow (JWT cookie) remains unchanged — passwords are still bcrypt-hashed
+ * and compared on the client/backend before storing the hash in Supabase.
+ */

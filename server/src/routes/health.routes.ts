@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import mongoose from 'mongoose';
+import { supabase } from '../db';
 
 export const healthRouter = Router();
 
@@ -7,15 +7,28 @@ export const healthRouter = Router();
  * Liveness + database status.
  * Render's cheap probe is `GET /health` (plain "ok", no DB); this richer
  * endpoint is what the UI's status dot and smoke tests consume.
- * Returns 503 when Mongo is not connected so a dead database
- * surfaces as a real failure instead of a fake "ok".
+ * Returns 503 when Supabase is not reachable.
  */
-healthRouter.get('/', (_req, res) => {
-  const connected = mongoose.connection.readyState === 1; // 1 = connected
-  res.status(connected ? 200 : 503).json({
-    status: 'ok',
-    mongo: connected ? 'connected' : 'disconnected',
-    uptimeSec: Math.round(process.uptime()),
-    timestamp: new Date().toISOString(),
-  });
+healthRouter.get('/', async (_req, res) => {
+  try {
+    const start = Date.now();
+    const { error } = await supabase.from('users').select('id', { count: 'exact', head: true }).limit(1);
+    const connected = !error;
+    
+    res.status(connected ? 200 : 503).json({
+      status: 'ok',
+      supabase: connected ? 'connected' : 'disconnected',
+      latencyMs: Date.now() - start,
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    res.status(503).json({
+      status: 'error',
+      supabase: 'disconnected',
+      error: err instanceof Error ? err.message : 'Unknown error',
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  }
 });

@@ -1,8 +1,6 @@
 import https from 'https';
 import path from 'path';
-import { Types } from 'mongoose';
-import { Room, type RoomDocument } from '../models/room.model';
-import { getSocketBus } from '../socketBus';
+import { supabase } from '../db';
 
 /**
  * Calls the Gemini API to generate an interview summary.
@@ -97,32 +95,6 @@ ${transcript}
 }
 
 /**
- * Extracts the chat transcript from a room's messages for summary generation.
- */
-export async function getRoomTranscript(
-  roomId: string
-): Promise<string> {
-  const room = await Room.findById(roomId);
-  if (!room) throw new Error('Room not found');
-
-  // Get messages - we'll use the chat model messages
-  const { MessageModel } = require('../models/message.model');
-  const messages = await MessageModel.find({ roomId })
-    .sort({ createdAt: 1 })
-    .lean();
-
-  const transcriptLines = messages
-    .filter((msg: any) => msg.text && msg.text.trim())
-    .map(
-      (msg: any) => `[${new Date(msg.createdAt).toLocaleTimeString()}] ${
-        msg.senderName || 'Unknown'
-      }: ${msg.text}`
-    );
-
-  return transcriptLines.join('\n') || 'No chat messages in this room.';
-}
-
-/**
  * Generates an AI-powered summary for a room and saves it as notes.
  * Only the interviewer can trigger this.
  */
@@ -134,16 +106,36 @@ export async function createAISummary(
   summary: string | null;
   saved: boolean;
 }> {
-  // Verify user is the interviewer
-  const room = await Room.findById(roomId);
-  if (!room) throw new Error('Room not found');
+  // Verify user is the interviewer by checking the room via Supabase
+  const { data: room, error: roomError } = await supabase
+    .from('rooms')
+    .select('interviewer_id')
+    .eq('id', roomId)
+    .single();
 
-  if (!userIdsMatch(String(room.interviewerId), userId)) {
+  if (roomError) throw new Error('Room not found');
+  if (room.interviewer_id !== userId) {
     throw new Error('Only the interviewer can generate AI summaries');
   }
 
-  // Get the transcript
-  const transcript = await getRoomTranscript(roomId);
+  // Get the transcript from messages
+  const { data: messages, error: msgError } = await supabase
+    .from('messages')
+    .select('*')
+    .eq('room_id', roomId)
+    .order('created_at', { ascending: true });
+
+  if (msgError) throw new Error(`Error fetching messages: ${msgError.message}`);
+
+  const transcriptLines = messages
+    .filter((msg: any) => msg.text && msg.text.trim())
+    .map(
+      (msg: any) => `[${new Date(msg.created_at).toLocaleTimeString()}] ${
+        msg.sender_name || 'Unknown'
+      }: ${msg.text}`
+    );
+
+  const transcript = transcriptLines.join('\n') || 'No chat messages in this room.';
 
   // Get API key from environment
   const { env } = require('../config/env');
@@ -155,14 +147,19 @@ export async function createAISummary(
   // Save summary as notes if generated
   let saved = false;
   if (summary && summary !== 'No transcript available for summary generation.') {
-    await Room.findByIdAndUpdate(roomId, { notes: summary }, { new: true });
+    const { error: updateError } = await supabase
+      .from('rooms')
+      .update({ notes: summary })
+      .eq('id', roomId);
+
+    if (updateError) throw new Error(`Error saving notes: ${updateError.message}`);
     saved = true;
   }
 
   return { summary, saved };
 }
 
-/** Helper: safe string ID extraction (copied from room.service.ts) */
+/** Helper: safe string ID extraction */
 function safeStringId(val: unknown): string {
   if (typeof val === 'string') return val;
   if (val && typeof val === 'object' && '_id' in val && val._id != null) {
@@ -172,7 +169,7 @@ function safeStringId(val: unknown): string {
   return String(val ?? '');
 }
 
-/** Helper: user ID match (copied from room.service.ts) */
+/** Helper: user ID match */
 function userIdsMatch(a: string, b: string): boolean {
   const astr = safeStringId(a);
   const bstr = safeStringId(b);
@@ -180,11 +177,8 @@ function userIdsMatch(a: string, b: string): boolean {
   if (astr === bstr) return true;
 
   if (/^[0-9a-fA-F]{24}$/.test(astr) && /^[0-9a-fA-F]{24}$/.test(bstr)) {
-    try {
-      return new Types.ObjectId(astr).equals(new Types.ObjectId(bstr));
-    } catch {
-      return false;
-    }
+    // ObjectId.compare is not available in Supabase, just compare strings
+    return astr.toLowerCase() === bstr.toLowerCase();
   }
   return false;
 }

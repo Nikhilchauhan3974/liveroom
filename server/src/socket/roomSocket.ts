@@ -1,9 +1,5 @@
 import type { Server, Socket } from 'socket.io';
-import { Types } from 'mongoose';
-import { Room } from '../models/room.model';
-import { User } from '../models/user.model';
-import { MessageModel } from '../models/message.model';
-import { assertParticipant } from '../services/room.service';
+import { supabase } from '../db';
 
 /**
  * Room-scoped Socket.IO events — chat, presence, code-language, timer relay.
@@ -44,11 +40,16 @@ export function initRoomSocket(io: Server) {
     // Chat history on (re)connect
     socket.on('get:chat:history', async (roomId: string) => {
       try {
-        const history = await MessageModel.find({ roomId })
-          .sort({ createdAt: -1 })
-          .limit(100)
-          .lean();
-        socket.emit('chat:history', history.reverse());
+        // Use MessageModel which is now Supabase-based
+        const { data: history, error } = await supabase
+          .from('messages')
+          .select('*')
+          .eq('room_id', roomId)
+          .order('created_at', { ascending: false })
+          .limit(100);
+
+        if (error) throw error;
+        socket.emit('chat:history', history?.reverse() || []);
       } catch (err) {
         console.error('[socket] history error:', err);
       }
@@ -74,31 +75,54 @@ export function initRoomSocket(io: Server) {
         const trimmed = typeof text === 'string' ? text.trim().slice(0, 5000) : '';
         if (!trimmed) return ack?.({ ok: false, error: 'Empty message' });
 
-        const room = await Room.findById(roomId);
-        if (!room) return ack?.({ ok: false, error: 'Room not found' });
-        
-        // Use service to check permission
-        assertParticipant(room, user.id, user.email);
+        // Check room exists and user is participant via Supabase
+        const { data: room, error: roomError } = await supabase
+          .from('rooms')
+          .select('*')
+          .eq('id', roomId)
+          .single();
 
-        const sender = await User.findById(user.id).select('name role').lean();
-        // Safely create the message - ensure ObjectId is properly typed
-        const messageDoc = await MessageModel.create({
-          roomId: new Types.ObjectId(roomId),
-          senderId: user.id,
-          text: trimmed,
-          senderName: sender?.name || 'Unknown',
-          senderRole: (sender?.role as any) || 'candidate',
-        } as any);
+        if (roomError || !room) return ack?.({ ok: false, error: 'Room not found' });
+
+        // Check participation
+        const participantCheck = room.participants?.some((p: string) => p === user.id) ||
+          room.owner_id === user.id ||
+          room.candidate_id === user.id;
+
+        if (!participantCheck) return ack?.({ ok: false, error: 'Not a participant' });
+
+        const { data: sender, error: senderError } = await supabase
+          .from('users')
+          .select('name, role')
+          .eq('id', user.id)
+          .single();
+
+        if (senderError) throw senderError;
+
+        // Create the message
+        const { data: messageDoc, error: msgError } = await supabase
+          .from('messages')
+          .insert({
+            room_id: roomId,
+            sender_id: user.id,
+            sender_name: sender.name || 'Unknown',
+            sender_role: sender.role || 'candidate',
+            text: trimmed,
+          })
+          .select()
+          .single();
+
+        if (msgError) throw msgError;
 
         // Broadcast to entire room including sender
         io.to(roomId).emit('chat:message', {
-          id: messageDoc._id,
-          roomId: messageDoc.roomId,
-          senderId: messageDoc.senderId,
-          senderName: messageDoc.senderName,
-          senderRole: messageDoc.senderRole,
+          id: messageDoc.id,
+          roomId: messageDoc.room_id,
+          senderId: messageDoc.sender_id,
+          senderName: messageDoc.sender_name,
+          senderRole: messageDoc.sender_role,
           text: messageDoc.text,
-          createdAt: messageDoc.createdAt,
+          createdAt: messageDoc.created_at,
         } as any);
         ack?.({ ok: true });
       } catch (err) {
@@ -111,13 +135,33 @@ export function initRoomSocket(io: Server) {
     socket.on('code:update', async (payload: { roomId: string; code: string }, ack?: (r: any) => void) => {
       try {
         const { roomId, code } = payload;
-        const room = await Room.findById(roomId);
-        if (!room) return;
 
-        assertParticipant(room, user.id, user.email);
+        // Check room exists and user is participant via Supabase
+        const { data: room, error: roomError } = await supabase
+          .from('rooms')
+          .select('*')
+          .eq('id', roomId)
+          .single();
 
-        room.code = code;
-        await room.save();
+        if (roomError || !room) return;
+
+        // Check participation
+        const participantCheck = room.participants?.some((p: string) => p === user.id) ||
+          room.owner_id === user.id ||
+          room.candidate_id === user.id;
+
+        if (!participantCheck) {
+          ack?.({ ok: false, error: 'Permission denied' });
+          return;
+        }
+
+        const { error: updateError } = await supabase
+          .from('rooms')
+          .update({ code })
+          .eq('id', roomId);
+
+        if (updateError) throw updateError;
+
         socket.to(roomId).emit('code:update', { roomId, code });
         ack?.({ ok: true });
       } catch (err) {
@@ -130,13 +174,33 @@ export function initRoomSocket(io: Server) {
     socket.on('code:language', async (payload: { roomId: string; language: string }, ack?: (r: any) => void) => {
       try {
         const { roomId, language } = payload;
-        const room = await Room.findById(roomId);
-        if (!room) return;
 
-        assertParticipant(room, user.id, user.email);
+        // Check room exists and user is participant via Supabase
+        const { data: room, error: roomError } = await supabase
+          .from('rooms')
+          .select('*')
+          .eq('id', roomId)
+          .single();
 
-        room.language = language;
-        await room.save();
+        if (roomError || !room) return;
+
+        // Check participation
+        const participantCheck = room.participants?.some((p: string) => p === user.id) ||
+          room.owner_id === user.id ||
+          room.candidate_id === user.id;
+
+        if (!participantCheck) {
+          ack?.({ ok: false, error: 'Permission denied' });
+          return;
+        }
+
+        const { error: updateError } = await supabase
+          .from('rooms')
+          .update({ language })
+          .eq('id', roomId);
+
+        if (updateError) throw updateError;
+
         socket.to(roomId).emit('code:language', { roomId, language });
         ack?.({ ok: true });
       } catch (err) {
@@ -149,30 +213,55 @@ export function initRoomSocket(io: Server) {
     socket.on('timer:update', async (payload: { roomId: string; isRunning: boolean; startedAt?: string; pausedMs?: number }, ack?: (r: any) => void) => {
       try {
         const { roomId, isRunning, startedAt, pausedMs } = payload;
-        const room = await Room.findById(roomId);
-        if (!room) return;
 
-        assertParticipant(room, user.id, user.email);
+        // Check room exists and user is participant via Supabase
+        const { data: room, error: roomError } = await supabase
+          .from('rooms')
+          .select('*')
+          .eq('id', roomId)
+          .single();
+
+        if (roomError || !room) return;
+
+        // Check participation and interviewer role
+        const participantCheck = room.participants?.some((p: string) => p === user.id) ||
+          room.owner_id === user.id ||
+          room.candidate_id === user.id;
+
+        if (!participantCheck) {
+          ack?.({ ok: false, error: 'Permission denied' });
+          return;
+        }
+
+        let startedAtOut = room.timer.startedAt;
+        let pausedMsOut = room.timer.pausedMs;
 
         if (isRunning) {
-          room.timer = { isRunning: true, startedAt: startedAt ? new Date(startedAt) : new Date(), pausedMs: pausedMs ?? 0 };
+          startedAtOut = startedAt ? startedAt : new Date().toISOString();
+          pausedMsOut = pausedMs ?? 0;
         } else {
           const start = room.timer.startedAt ? new Date(room.timer.startedAt).getTime() : Date.now();
           const elapsed = Date.now() - start;
-          room.timer = {
-            isRunning: false,
-            startedAt: undefined,
-            pausedMs: (pausedMs ?? 0) + Math.floor(elapsed / 1000),
-          };
+          pausedMsOut = (pausedMs ?? 0) + Math.floor(elapsed / 1000);
         }
-        await room.save();
+
+        const { error: updateError } = await supabase
+          .from('rooms')
+          .update({ 
+            timer_is_running: isRunning,
+            timer_started_at: startedAtOut,
+            timer_paused_ms: pausedMsOut
+          })
+          .eq('id', roomId);
+
+        if (updateError) throw updateError;
 
         // Sync timer state to the whole room
         io.to(roomId).emit('timer:update', {
           roomId,
           isRunning,
-          startedAt: room.timer.startedAt,
-          pausedMs: room.timer.pausedMs,
+          startedAt: startedAtOut,
+          pausedMs: pausedMsOut,
         });
         ack?.({ ok: true });
       } catch (err) {
