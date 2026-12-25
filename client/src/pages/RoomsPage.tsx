@@ -236,7 +236,8 @@ function ScheduleModal({ onClose, onCreated }: { onClose: () => void; onCreated:
   const [camera, setCamera] = useState(true);
   const [audio, setAudio] = useState(true);
   const [screenShare, setScreenShare] = useState(true);
-  const [candidateEmail, setCandidateEmail] = useState('');
+  const [candidateEmails, setCandidateEmails] = useState<string[]>([]);
+  const [newEmail, setNewEmail] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -252,7 +253,7 @@ function ScheduleModal({ onClose, onCreated }: { onClose: () => void; onCreated:
         scheduledAt: new Date(datetime).toISOString(),
         durationMinutes: duration,
         eligibility: { camera, audio, screenShare },
-        allowedEmails: candidateEmail.trim() ? [candidateEmail.trim()] : [],
+        allowedEmails: candidateEmails,
       });
       onCreated(room);
     } catch (err) {
@@ -320,14 +321,58 @@ function ScheduleModal({ onClose, onCreated }: { onClose: () => void; onCreated:
             </div>
           </div>
 
-          <Field label="Candidate email (optional — they can join by email match)">
-            <TextInput
-              type="email"
-              value={candidateEmail}
-              onChange={(e) => setCandidateEmail(e.target.value)}
-              placeholder="candidate@example.com"
-            />
-          </Field>
+          {candidateEmails.length > 0 ? (
+              <div className="flex flex-wrap gap-2 mb-3 text-xs text-slate-400">
+                {candidateEmails.map((e, i) => (
+                  <span
+                    key={i}
+                    className="rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[10px]"
+                  >
+                    {e}
+                    <button
+                      onClick={() => setCandidateEmails(
+                        candidateEmails.filter((_, idx) => idx !== i)
+                      )}
+                      className="ml-1 text-rose-400 hover:text-rose-300 text-[1px]"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            <div>
+              <div>
+                <label className="mb-1.5 block text-sm font-medium text-slate-300">
+                  Add candidate emails
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="email"
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="type email..."
+                    className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-sm outline-none focus:ring-2 focus:border-emerald-400 focus:ring-emerald-400/30"
+                  />
+                  <PrimaryButton
+                    onClick={() => {
+                      if (newEmail.trim() && !candidateEmails.includes(newEmail.trim())) {
+                        setCandidateEmails((prev) => [...prev, newEmail.trim()]);
+                        setNewEmail('');
+                      }
+                    }}
+                    className="w-auto shrink-0"
+                  >
+                    +Add
+                  </PrimaryButton>
+                </div>
+              </div>
+              {candidateEmails.length > 0 && (
+                <p className="mt-1 text-xs text-slate-500">
+                  {candidateEmails.length} candidate{'s'.substring(0, 0)}
+                </p>
+              )}
+            </div>
 
           <div className="flex justify-end gap-2 pt-1">
             <button type="button" onClick={onClose} className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-300 hover:border-slate-500">

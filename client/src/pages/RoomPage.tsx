@@ -59,6 +59,8 @@ export default function RoomPage() {
   const isInterviewer = !!room && (room.interviewer?.id === user?.id || room.interviewer?._id === user?.id);
   const inviteUrl = `${VITE_API_URL}/join/${room?.inviteCode ?? ''}`;
 
+  const inviteUrl = `${VITE_API_URL}/join/${room?.inviteCode ?? ''}`;
+
   useEffect(() => {
     if (!roomId) return;
     loadRoom();
@@ -252,6 +254,67 @@ export default function RoomPage() {
         <PrimaryButton onClick={() => navigate('/app')} className="mt-4 w-auto">
           Back to Dashboard
         </PrimaryButton>
+      </div>
+    );
+  }
+
+  // Pre-join lobby / permission check
+  if (!connected) {
+    return (
+      <div className="min-h-screen flex flex-col items-center justify-center bg-slate-950 text-slate-100">
+        <h2 className="text-2xl font-bold mb-6">Join Interview</h2>
+        <div className="bg-slate-800/50 rounded-2xl p-8 mb-8">
+          <div className="flex items-center gap-3 mb-4">
+            <video
+              ref={videoRef}
+              autoPlay
+              muted
+              playsInline
+              className="h-32 w-40 rounded-lg border border-slate-700"
+            />
+          </div>
+          <div>
+            <p className="text-sm text-slate-400 mb-2">Camera & Microphone Access</p>
+            <div className="flex gap-2">
+              <span className={`inline-flex items-center roundedbg-${
+                cameraStatus === 'allowed' ? 'emerald-500' : cameraStatus === 'denied' ? 'rose-500' : 'amber-500'
+              }/20 border-${
+                cameraStatus === 'allowed' ? 'emerald-400' : cameraStatus === 'denied' ? 'rose-400' : 'amber-400'
+              }/40 text-${
+                cameraStatus === 'allowed' ? 'emerald-300' : cameraStatus === 'denied' ? 'rose-300' : 'amber-300'
+              } px-3 py-1.5 text-xs font-medium ${
+                cameraStatus === 'allowed' ? 'shadow-emerald-200' : cameraStatus === 'denied' ? 'shadow-rose-200' : 'shadow-amber-200'
+              }`}>
+                <span className="w-2 h-2 rounded-full {${
+                  cameraStatus === 'allowed'
+                    ? 'bg-emerald-400'
+                    : cameraStatus === 'denied'
+                    ? 'bg-rose-400'
+                    : 'bg-amber-400'
+                }}"></span>
+                <span>{cameraStatus.toUpperCase()}</span>
+              </span>
+            </div>
+            <div className="mt-3">
+              <p className="text-xs text-slate-500">Camera: {cameraStatus}</p>
+              <p className="text-xs text-slate-500">Microphone: {micStatus.toUpperCase()}</p>
+              {cameraStatus !== 'allowed' || micStatus !== 'allowed' && (
+                <button
+                  onClick={() => requestPermissions()}
+                  className="mt-2 rounded-lg border border-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
+                >
+                  Request Permissions
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+        <button
+          onClick={() => navigate('/app')}
+          className="mt-6 rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-300 hover:text-slate-200"
+        >
+          Skip interview
+        </button>
       </div>
     );
   }
