@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Link, useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, Check, Copy, Star } from 'lucide-react';
 import { roomsApi, type Room, type Message, type PresenceUser, type RoomLanguage, ApiError } from '../lib/api';
-import { VITE_API_URL } from '../lib/apiConfig';
+import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth';
 import { getSocket } from '../lib/socket';
 import { PrimaryButton, ErrorBanner, Field } from '../components/form';
@@ -36,6 +35,22 @@ const STATUS_STYLE: Record<string, string> = {
  */
 export default function RoomPage() {
   const { user } = useAuth();
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [cameraStatus, setCameraStatus] = useState<'checking' | 'allowed' | 'denied'>('checking');
+  const [micStatus, setMicStatus] = useState<'checking' | 'allowed' | 'denied'>('checking');
+  const requestPermissions = async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+      setCameraStatus('allowed');
+      setMicStatus('allowed');
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+      }
+    } catch {
+      setCameraStatus('denied');
+      setMicStatus('denied');
+    }
+  };
   const { roomId = '' } = useParams<{ roomId: string }>();
   const navigate = useNavigate();
 
@@ -57,9 +72,7 @@ export default function RoomPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   const isInterviewer = !!room && (room.interviewer?.id === user?.id || room.interviewer?._id === user?.id);
-  const inviteUrl = `${VITE_API_URL}/join/${room?.inviteCode ?? ''}`;
-
-  const inviteUrl = `${VITE_API_URL}/join/${room?.inviteCode ?? ''}`;
+  const inviteUrl = `${window.location.origin}/join/${room?.inviteCode ?? ''}`;
 
   useEffect(() => {
     if (!roomId) return;
