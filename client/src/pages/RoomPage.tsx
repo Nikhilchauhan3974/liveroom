@@ -51,6 +51,10 @@ export default function RoomPage() {
       setMicStatus('denied');
     }
   };
+  
+  useEffect(() => {
+    requestPermissions();
+  }, []);
   const { roomId = '' } = useParams<{ roomId: string }>();
   const navigate = useNavigate();
 

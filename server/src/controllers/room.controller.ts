@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from 'express';
 import * as roomService from '../services/room.service';
+import { supabase } from '../db';
 import { AppError } from '../utils/appError';
 
 /**
@@ -90,7 +91,12 @@ export async function getRoom(req: Request, res: Response, next: NextFunction) {
   try {
     const room = await roomService.findByIdForAuth(paramRoomId(req));
     if (!room) throw AppError.notFound('Room not found');
-    roomService.assertParticipant(room, req.user!.id, req.user!.email);
+    const authResult = roomService.assertParticipant(room, req.user!.id, req.user!.email);
+    if (!authResult.allowed) throw AppError.forbidden('You are not a participant in this room');
+    // If auto-added, persist the participant update
+    if (authResult.autoAdded) {
+      await supabase.from('rooms').update({ participants: [...room.participants, req.user!.id] }).eq('id', room.id);
+    }
     res.json({ room });
   } catch (err) {
     next(err);

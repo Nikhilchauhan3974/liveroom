@@ -90,27 +90,30 @@ function userCanParticipate(
   room: { interviewerId: string; participants: string[]; candidateId?: string; allowedEmails: string[] },
   userId: string,
   userEmail?: string
-): boolean {
-  if (room.interviewerId === userId) return true;
+): { allowed: boolean; autoAdded: boolean } {
+  if (room.interviewerId === userId) return { allowed: true, autoAdded: false };
 
   const parts = room.participants ?? [];
-  if (parts.includes(userId)) return true;
+  if (parts.includes(userId)) return { allowed: true, autoAdded: false };
 
-  if (room.candidateId && room.candidateId === userId) return true;
+  if (room.candidateId && room.candidateId === userId) return { allowed: true, autoAdded: false };
 
   const allowedEmails = room.allowedEmails || [];
   const lower = userEmail?.toLowerCase();
-  if (lower && allowedEmails.some((e: string) => e.toLowerCase() === lower)) return true;
+  const emailMatches = lower && allowedEmails.some((e: string) => e.toLowerCase() === lower);
 
-  return false;
+  if (emailMatches && !parts.includes(userId)) {
+    // Auto-add user to participants — caller will persist this change
+    return { allowed: true, autoAdded: true };
+  }
+
+  return { allowed: false, autoAdded: false };
 }
 
 /** Central participation check — used by chat endpoints and socket events. */
-export function assertParticipant(room: any, userId: string, userEmail?: string): void {
+export function assertParticipant(room: any, userId: string, userEmail?: string): { allowed: boolean; autoAdded: boolean } {
   const mapped = 'ownerId' in room ? room : mapRoomSupabaseToTs(room);
-  if (!userCanParticipate(mapped, userId, userEmail)) {
-    throw AppError.forbidden('You are not a participant in this room');
-  }
+  return userCanParticipate(mapped, userId, userEmail);
 }
 
 /** Timer state helper. */
