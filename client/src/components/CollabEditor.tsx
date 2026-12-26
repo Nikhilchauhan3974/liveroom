@@ -19,7 +19,18 @@ import { getSocket } from '../lib/socket';
  * augmentation that `monaco-editor` doesn't ship.
  */
 (self as { MonacoEnvironment?: monaco.Environment }).MonacoEnvironment = {
-  getWorker: () => new EditorWorker(),
+  getWorker: () => {
+    try {
+      return new EditorWorker();
+    } catch {
+      // Fallback stub worker so an unhandled rejection never crashes the room.
+      const blob = new Blob(
+        ['console.warn("[Monaco] Editor worker unavailable, using stub.");'],
+        { type: 'application/javascript' },
+      );
+      return new Worker(URL.createObjectURL(blob));
+    }
+  },
 };
 
 interface Peer {

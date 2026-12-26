@@ -2,32 +2,25 @@ import type { Server, Socket } from 'socket.io';
 import { supabase } from '../db';
 import {
   assertParticipant,
-  mapRoomSupabaseToTs,
-  generateInviteCodeAsync,
-  findByInviteCode,
-  listMyRooms,
-  findByIdForAuth,
-  createRoom,
-  joinByInviteCode,
-  joinRoom,
-  updateStatus,
-  setNotes,
-  getNotes,
-  getMessages,
-  addMessage,
-  getRating,
-  setRating,
-  setLanguage,
-  requestStart,
-  getTimer,
-  startTimer,
-  stopTimer,
-  resetTimer
 } from '../services/room.service';
 
 /**
  * Room-scoped Socket.IO events — chat, presence, code-language, timer relay.
+ *
+ * The Yjs CRDT half lives in yjsSocket.ts. It finds the active room doc via
+ * `socket.data.room`, which the join handlers here set on both the modern
+ * (`room:join`) and legacy (`join-room`, emitted by the editor component)
+ * entry points.
  */
+
+/** The shape of socket.data this handler maintains (user set by initSocket). */
+interface SocketDataShape {
+  user?: { id: string; role?: string; email?: string };
+  room?: string;
+  name?: string;
+  [key: string]: unknown;
+}
+
 export function initRoomSocket(io: Server) {
   io.on('connection', (socket: Socket) => {
     // The handshake is already authenticated: socket.data.user is { id, role, email }
@@ -37,34 +30,148 @@ export function initRoomSocket(io: Server) {
     // Local state for the socket session
     let currentRoomId: string | null = null;
 
-    // Roster: list user IDs connected to a room
+    // Enrich this session with the user's display name (used by the roster
+    // so presence broadcasts show names, not just ids). Fire-and-forget:
+    // a failed lookup just leaves name empty, never blocks the connection.
+    void (async () => {
+      try {
+        const { data: profile } = await supabase
+          .from('users')
+          .select('name')
+          .eq('id', user.id)
+          .maybeSingle();
+        const name =
+          profile?.name ||
+          (user.email && user.email.split('@')[0] ? user.email.split('@')[0] : 'Guest');
+        (socket.data as SocketDataShape).name = name;
+      } catch {
+        /* non-fatal — roster falls back to empty name */
+      }
+    })();
+
+    // Roster: list connected users' ids + roles + names for a room.
     const rosterFor = (roomId: string) => {
-      const participants = io.sockets.adapter.rooms.get(roomId) ?? new Set();
-      return Array.from(participants)
+      const socketsInRoom = io.sockets.adapter.rooms.get(roomId) ?? new Set<string>();
+      return Array.from(socketsInRoom)
         .map((socketId) => {
           const sock = io.sockets.sockets.get(socketId);
-          return sock?.data?.user ? { id: sock.data.user.id, role: sock.data.user.role } : null;
+          const u = sock?.data?.user as { id?: string; role?: string } | undefined;
+          if (!u?.id) return null;
+          return {
+            id: u.id,
+            role: u.role ?? '',
+            name: String((sock?.data as SocketDataShape | undefined)?.name ?? ''),
+          };
         })
-        .filter(Boolean);
+        .filter((x): x is { id: string; role: string; name: string } => x !== null);
     };
 
     const joinRoomInternal = (roomId: string) => {
-      if (currentRoomId) socket.leave(currentRoomId);
+      if (currentRoomId && currentRoomId !== roomId) socket.leave(currentRoomId);
       socket.join(roomId);
       currentRoomId = roomId;
+      // The Yjs relay (yjsSocket.ts) finds the room's doc via socket.data.room.
+      (socket.data as SocketDataShape).room = roomId;
     };
 
-    const leaveRoomInternal = () => {
-      if (currentRoomId) {
-        socket.leave(currentRoomId);
-        currentRoomId = null;
-      }
+    /** Leave the current room; returns the room id we left (or null). */
+    const leaveRoomInternal = (): string | null => {
+      if (!currentRoomId) return null;
+      const leaving = currentRoomId;
+      socket.leave(leaving);
+      currentRoomId = null;
+      delete (socket.data as SocketDataShape).room;
+      return leaving;
     };
+
+    /** Shared join logic: check participation, auto-add, join + broadcast. */
+    const performRoomJoin = async (
+      roomId: string,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!/^[\w-]{1,64}$/.test(String(roomId ?? ''))) {
+        return { ok: false, error: 'Invalid room id' };
+      }
+
+      const { data: room, error: roomError } = await supabase
+        .from('rooms')
+        .select('*')
+        .eq('id', roomId)
+        .single();
+
+      if (roomError || !room) return { ok: false, error: 'Room not found' };
+
+      const authResult = assertParticipant(room, user.id, user.email);
+      if (!authResult.allowed) return { ok: false, error: 'Not a participant' };
+
+      // If auto-added (email matched allowedEmails), persist the participant update.
+      if (authResult.autoAdded) {
+        const parts = Array.isArray(room.participants) ? room.participants : [];
+        await supabase
+          .from('rooms')
+          .update({ participants: parts.includes(user.id) ? parts : [...parts, user.id] })
+          .eq('id', roomId);
+      }
+
+      joinRoomInternal(roomId);
+
+      // Broadcast updated presence to everyone in the room so both browsers
+      // flip from "0 online" to the real count.
+      io.to(roomId).emit('room:presence', { roomId, users: rosterFor(roomId) });
+
+      return { ok: true };
+    };
+
+    // Join a room (the modern entry point — the client's Join button emits this).
+    socket.on('room:join', async (roomId: string, ack?: (r: { ok: boolean; error?: string }) => void) => {
+      try {
+        const result = await performRoomJoin(roomId);
+        ack?.(result);
+      } catch (err) {
+        console.error('[room:join] error:', err);
+        ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
+      }
+    });
+
+    // Leave a room.
+    socket.on('room:leave', () => {
+      const leaving = leaveRoomInternal();
+      if (leaving) io.to(leaving).emit('room:presence', { roomId: leaving, users: rosterFor(leaving) });
+    });
+
+    // Legacy join-room — emitted by the Yjs editor component. It carries the
+    // ack the editor waits on before opening the editor channel, so it must
+    // behave exactly like room:join (participation check + data.room + ack).
+    socket.on('join-room', async (roomId: string, ack?: (r: { ok: boolean; error?: string }) => void) => {
+      try {
+        const result = await performRoomJoin(roomId);
+        ack?.(result);
+      } catch (err) {
+        console.error('[join-room] error:', err);
+        ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
+      }
+    });
+
+    // Legacy leave aliases (the editor emits yjs-leave-room on unmount).
+    socket.on('leave-room', () => {
+      const leaving = leaveRoomInternal();
+      if (leaving) io.to(leaving).emit('room:presence', { roomId: leaving, users: rosterFor(leaving) });
+    });
+    socket.on('yjs-leave-room', () => {
+      const leaving = leaveRoomInternal();
+      if (leaving) io.to(leaving).emit('room:presence', { roomId: leaving, users: rosterFor(leaving) });
+    });
+
+    // --- Cleanup: drop presence when this socket leaves the app entirely.
+    socket.on('disconnect', () => {
+      const leaving = leaveRoomInternal();
+      if (leaving) {
+        io.to(leaving).emit('room:presence', { roomId: leaving, users: rosterFor(leaving) });
+      }
+    });
 
     // Chat history on (re)connect
     socket.on('get:chat:history', async (roomId: string) => {
       try {
-        // Use MessageModel which is now Supabase-based
         const { data: history, error } = await supabase
           .from('messages')
           .select('*')
@@ -73,158 +180,259 @@ export function initRoomSocket(io: Server) {
           .limit(100);
 
         if (error) throw error;
-        socket.emit('chat:history', history?.reverse() || []);
+        socket.emit('chat:history', (history ?? []).reverse());
       } catch (err) {
         console.error('[socket] history error:', err);
       }
     });
 
-    // Join a room
-    socket.on('room:join', async (roomId: string, ack?: (r: any) => void) => {
-      try {
-        // Check participation + auto-add if email matches allowedEmails
-        const { data: room, error: roomError } = await supabase
-          .from('rooms')
-          .select('*')
-          .eq('id', roomId)
-          .single();
-
-        if (roomError || !room) return ack?.({ ok: false, error: 'Room not found' });
-
-        const authResult = assertParticipant(room, user.id, user.email);
-        if (!authResult.allowed) return ack?.({ ok: false, error: 'Not a participant' });
-
-        // If auto-added, persist the participant update
-        if (authResult.autoAdded) {
-          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
-        }
-
-        joinRoomInternal(roomId);
-
-        // Broadcast updated presence to everyone in the room
-        io.to(roomId).emit('room:presence', { roomId, users: rosterFor(roomId) });
-
-        ack?.({ ok: true });
-      } catch (err) {
-        ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
-      }
-    });
-
-    // Leave a room
-    socket.on('room:leave', () => leaveRoomInternal());
-
     // Chat message (persist + broadcast)
-    socket.on('chat:message', async (payload: { roomId: string; text: string }, ack?: (r: any) => void) => {
-      try {
-        const { roomId, text } = payload;
-        const trimmed = typeof text === 'string' ? text.trim().slice(0, 5000) : '';
-        if (!trimmed) return ack?.({ ok: false, error: 'Empty message' });
+    socket.on(
+      'chat:message',
+      async (payload: { roomId: string; text: string }, ack?: (r: { ok: boolean; error?: string }) => void) => {
+        try {
+          const { roomId, text } = payload ?? ({} as { roomId: string; text: string });
+          const trimmed = typeof text === 'string' ? text.trim().slice(0, 5000) : '';
+          if (!trimmed) return ack?.({ ok: false, error: 'Empty message' });
 
-        // Check room exists and user is participant via Supabase
-        const { data: room, error: roomError } = await supabase
-          .from('rooms')
-          .select('*')
-          .eq('id', roomId)
-          .single();
+          // Check room exists and user is participant via Supabase
+          const { data: room, error: roomError } = await supabase
+            .from('rooms')
+            .select('*')
+            .eq('id', roomId)
+            .single();
 
-        if (roomError || !room) return ack?.({ ok: false, error: 'Room not found' });
+          if (roomError || !room) return ack?.({ ok: false, error: 'Room not found' });
 
-        // Check participation using assertParticipant
-        const authResult = assertParticipant(room, user.id, user.email);
-        if (!authResult.allowed) return ack?.({ ok: false, error: 'Not a participant' });
+          const authResult = assertParticipant(room, user.id, user.email);
+          if (!authResult.allowed) return ack?.({ ok: false, error: 'Not a participant' });
 
-        // If auto-added, persist the participant update
-        if (authResult.autoAdded) {
-          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
+          if (authResult.autoAdded) {
+            const parts = Array.isArray(room.participants) ? room.participants : [];
+            await supabase
+              .from('rooms')
+              .update({ participants: parts.includes(user.id) ? parts : [...parts, user.id] })
+              .eq('id', roomId);
+          }
+
+          const { data: sender, error: senderError } = await supabase
+            .from('users')
+            .select('name, role')
+            .eq('id', user.id)
+            .single();
+
+          if (senderError) throw senderError;
+
+          const { data: messageDoc, error: msgError } = await supabase
+            .from('messages')
+            .insert({
+              room_id: roomId,
+              sender_id: user.id,
+              sender_name: sender?.name || 'Unknown',
+              sender_role: sender?.role || 'candidate',
+              text: trimmed,
+            })
+            .select()
+            .single();
+
+          if (msgError) throw msgError;
+
+          // Broadcast to entire room including sender. All fields are
+          // normalized so the client never receives undefined/null strings.
+          io.to(roomId).emit('chat:message', {
+            id: String(messageDoc?.id ?? ''),
+            roomId: String(messageDoc?.room_id ?? roomId),
+            senderId: String(messageDoc?.sender_id ?? user.id),
+            senderName: messageDoc?.sender_name || sender?.name || 'Unknown',
+            senderRole: messageDoc?.sender_role || sender?.role || 'candidate',
+            text: messageDoc?.text ?? trimmed,
+            createdAt: messageDoc?.created_at ?? new Date().toISOString(),
+          });
+          ack?.({ ok: true });
+        } catch (err) {
+          console.error('[socket] chat:message error:', err);
+          ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
         }
+      },
+    );
 
-        const { data: sender, error: senderError } = await supabase
-          .from('users')
-          .select('name, role')
-          .eq('id', user.id)
-          .single();
+    // Code: update — persist the shared buffer to the room row (the live
+    // collaborative edits travel over the Yjs relay, not this event).
+    socket.on(
+      'code:update',
+      async (payload: { roomId: string; code: string }, ack?: (r: { ok: boolean; error?: string }) => void) => {
+        try {
+          const { roomId, code } = payload ?? ({} as { roomId: string; code: string });
+          const value = typeof code === 'string' ? code : '';
 
-        if (senderError) throw senderError;
+          const { data: room, error: roomError } = await supabase
+            .from('rooms')
+            .select('*')
+            .eq('id', roomId)
+            .single();
 
-        // Create the message
-        const { data: messageDoc, error: msgError } = await supabase
-          .from('messages')
-          .insert({
-            room_id: roomId,
-            sender_id: user.id,
-            sender_name: sender.name || 'Unknown',
-            sender_role: sender.role || 'candidate',
-            text: trimmed,
-          })
-          .select()
-          .single();
+          if (roomError || !room) return;
 
-        if (msgError) throw msgError;
+          const authResult = assertParticipant(room, user.id, user.email);
+          if (!authResult.allowed) {
+            ack?.({ ok: false, error: 'Permission denied' });
+            return;
+          }
 
-        // Broadcast to entire room including sender
-        io.to(roomId).emit('chat:message', {
-          id: messageDoc.id,
-          roomId: messageDoc.room_id,
-          senderId: messageDoc.sender_id,
-          senderName: messageDoc.sender_name,
-          senderRole: messageDoc.sender_role,
-          text: messageDoc.text,
-          createdAt: messageDoc.created_at,
-        } as any);
-        ack?.({ ok: true });
-      } catch (err) {
-        console.error('[socket] chat:message error:', err);
-        ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
-      }
-    });
+          if (authResult.autoAdded) {
+            const parts = Array.isArray(room.participants) ? room.participants : [];
+            await supabase
+              .from('rooms')
+              .update({ participants: parts.includes(user.id) ? parts : [...parts, user.id] })
+              .eq('id', roomId);
+          }
 
-    // Code: update
-    socket.on('code:update', async (payload: { roomId: string; code: string }, ack?: (r: any) => void) => {
-      try {
-        const { roomId, code } = payload;
+          const { error: updateError } = await supabase
+            .from('rooms')
+            .update({ code: value })
+            .eq('id', roomId);
 
-        // Check room exists and user is participant via Supabase
-        const { data: room, error: roomError } = await supabase
-          .from('rooms')
-          .select('*')
-          .eq('id', roomId)
-          .single();
+          if (updateError) throw updateError;
 
-        if (roomError || !room) return;
-
-        // Check participation using assertParticipant
-        const authResult = assertParticipant(room, user.id, user.email);
-        if (!authResult.allowed) {
-          ack?.({ ok: false, error: 'Permission denied' });
-          return;
+          socket.to(roomId).emit('code:update', { roomId, code: value });
+          ack?.({ ok: true });
+        } catch (err) {
+          console.error('[socket] code:update error:', err);
+          ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
         }
-
-        // If auto-added, persist the participant update
-        if (authResult.autoAdded) {
-          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
-        }
-
-        const { error: updateError } = await supabase
-          .from('rooms')
-          .update({ code })
-          .eq('id', roomId);
-
-        if (updateError) throw updateError;
-
-        socket.to(roomId).emit('code:update', { roomId, code });
-        ack?.({ ok: true });
-      } catch (err) {
-        console.error('[socket] code:update error:', err);
-        ack?.({ ok: false, error: 'Permission denied' });
-      }
-    });
+      },
+    );
 
     // Code: language
-    socket.on('code:language', async (payload: { roomId: string; language: string }, ack?: (r: any) => void) => {
-      try {
-        const { roomId, language } = payload;
+    socket.on(
+      'code:language',
+      async (payload: { roomId: string; language: string }, ack?: (r: { ok: boolean; error?: string }) => void) => {
+        try {
+          const { roomId, language } = payload ?? ({} as { roomId: string; language: string });
 
-        // Check room exists and user is participant via Supabase
+          const { data: room, error: roomError } = await supabase
+            .from('rooms')
+            .select('*')
+            .eq('id', roomId)
+            .single();
+
+          if (roomError || !room) return;
+
+          const authResult = assertParticipant(room, user.id, user.email);
+          if (!authResult.allowed) {
+            ack?.({ ok: false, error: 'Permission denied' });
+            return;
+          }
+
+          if (authResult.autoAdded) {
+            const parts = Array.isArray(room.participants) ? room.participants : [];
+            await supabase
+              .from('rooms')
+              .update({ participants: parts.includes(user.id) ? parts : [...parts, user.id] })
+              .eq('id', roomId);
+          }
+
+          const { error: updateError } = await supabase
+            .from('rooms')
+            .update({ language })
+            .eq('id', roomId);
+
+          if (updateError) throw updateError;
+
+          socket.to(roomId).emit('code:language', { roomId, language });
+          ack?.({ ok: true });
+        } catch (err) {
+          console.error('[socket] code:language error:', err);
+          ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
+        }
+      },
+    );
+
+    // Timer: update — interviewer-only controls, broadcast to the whole room.
+    // Clients send either a flat payload ({ roomId, isRunning, ... }) or the
+    // nested TimerState ({ roomId, timer: { isRunning, startedAt, pausedMs } });
+    // both shapes are accepted.
+    socket.on(
+      'timer:update',
+      async (
+        payload: {
+          roomId: string;
+          isRunning?: boolean;
+          startedAt?: string | null;
+          pausedMs?: number;
+          timer?: { isRunning: boolean; startedAt: string | null; pausedMs: number };
+        },
+        ack?: (r: { ok: boolean; error?: string }) => void,
+      ) => {
+        try {
+          const { roomId } = payload ?? ({} as { roomId: string });
+          // Clients (the Timer component) send the TimerState nested: { roomId, timer }
+          const isRunning = Boolean(payload?.isRunning ?? payload?.timer?.isRunning);
+          const startedAt: string | null | undefined =
+            payload?.startedAt !== undefined ? payload?.startedAt : payload?.timer?.startedAt;
+          const pausedMsIn: number | undefined =
+            payload?.pausedMs !== undefined ? payload?.pausedMs : payload?.timer?.pausedMs;
+
+          const { data: room, error: roomError } = await supabase
+            .from('rooms')
+            .select('*')
+            .eq('id', roomId)
+            .single();
+
+          if (roomError || !room) return;
+
+          // Timer is an interviewer-only control surface.
+          const roomOwnerId = String(room.owner_id ?? '');
+          if (user.id !== roomOwnerId) {
+            ack?.({ ok: false, error: 'Only the interviewer can control the timer' });
+            return;
+          }
+
+          let startedAtOut: string | null = room.timer_started_at ?? null;
+          let pausedMsOut: number = Number(room.timer_paused_ms ?? 0);
+
+          if (isRunning) {
+            startedAtOut = startedAt ?? new Date().toISOString();
+            pausedMsOut = pausedMsIn ?? 0;
+          } else {
+            const startMs = startedAtOut ? new Date(startedAtOut).getTime() : Date.now();
+            const elapsedMs = Math.max(0, Date.now() - startMs);
+            // Fold the elapsed time into the paused total (ms stays ms).
+            pausedMsOut = pausedMsOut + Math.floor(elapsedMs);
+            startedAtOut = null;
+          }
+
+          const { error: updateError } = await supabase
+            .from('rooms')
+            .update({
+              timer_is_running: isRunning,
+              timer_started_at: startedAtOut,
+              timer_paused_ms: pausedMsOut,
+            })
+            .eq('id', roomId);
+
+          if (updateError) throw updateError;
+
+          // Sync timer state to the whole room.
+          io.to(roomId).emit('timer:update', {
+            roomId,
+            timer: {
+              isRunning,
+              startedAt: startedAtOut,
+              pausedMs: pausedMsOut,
+            },
+          });
+          ack?.({ ok: true });
+        } catch (err) {
+          console.error('[socket] timer:update error:', err);
+          ack?.({ ok: false, error: err instanceof Error ? err.message : 'Internal error' });
+        }
+      },
+    );
+
+    // Presence ping — any participant can request the current roster.
+    socket.on('room:presence', async (roomId: string) => {
+      try {
         const { data: room, error: roomError } = await supabase
           .from('rooms')
           .select('*')
@@ -233,104 +441,13 @@ export function initRoomSocket(io: Server) {
 
         if (roomError || !room) return;
 
-        // Check participation using assertParticipant
         const authResult = assertParticipant(room, user.id, user.email);
-        if (!authResult.allowed) {
-          ack?.({ ok: false, error: 'Permission denied' });
-          return;
-        }
+        if (!authResult.allowed) return;
 
-        // If auto-added, persist the participant update
-        if (authResult.autoAdded) {
-          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
-        }
-
-        const { error: updateError } = await supabase
-          .from('rooms')
-          .update({ language })
-          .eq('id', roomId);
-
-        if (updateError) throw updateError;
-
-        socket.to(roomId).emit('code:language', { roomId, language });
-        ack?.({ ok: true });
+        io.to(roomId).emit('room:presence', { roomId, users: rosterFor(roomId) });
       } catch (err) {
-        console.error('[socket] code:language error:', err);
-        ack?.({ ok: false, error: 'Permission denied' });
+        console.error('[socket] room:presence error:', err);
       }
-    });
-
-    // Timer: update
-    socket.on('timer:update', async (payload: { roomId: string; isRunning: boolean; startedAt?: string; pausedMs?: number }, ack?: (r: any) => void) => {
-      try {
-        const { roomId, isRunning, startedAt, pausedMs } = payload;
-
-        // Check room exists and user is participant via Supabase
-        const { data: room, error: roomError } = await supabase
-          .from('rooms')
-          .select('*')
-          .eq('id', roomId)
-          .single();
-
-        if (roomError || !room) return;
-
-        // Check participation and interviewer role using assertParticipant
-        const authResult = assertParticipant(room, user.id, user.email);
-        if (!authResult.allowed) {
-          ack?.({ ok: false, error: 'Permission denied' });
-          return;
-        }
-
-        // If auto-added, persist the participant update
-        if (authResult.autoAdded) {
-          await supabase.from('rooms').update({ participants: [...room.participants, user.id] }).eq('id', roomId);
-        }
-
-        let startedAtOut = room.timer.startedAt;
-        let pausedMsOut = room.timer.pausedMs;
-
-        if (isRunning) {
-          startedAtOut = startedAt ? startedAt : new Date().toISOString();
-          pausedMsOut = pausedMs ?? 0;
-        } else {
-          const start = room.timer.startedAt ? new Date(room.timer.startedAt).getTime() : Date.now();
-          const elapsed = Date.now() - start;
-          pausedMsOut = (pausedMs ?? 0) + Math.floor(elapsed / 1000);
-        }
-
-        const { error: updateError } = await supabase
-          .from('rooms')
-          .update({ 
-            timer_is_running: isRunning,
-            timer_started_at: startedAtOut,
-            timer_paused_ms: pausedMsOut
-          })
-          .eq('id', roomId);
-
-        if (updateError) throw updateError;
-
-        // Sync timer state to the whole room
-        io.to(roomId).emit('timer:update', {
-          roomId,
-          isRunning,
-          startedAt: startedAtOut,
-          pausedMs: pausedMsOut,
-        });
-        ack?.({ ok: true });
-      } catch (err) {
-        console.error('[socket] timer:update error:', err);
-        ack?.({ ok: false, error: 'Permission denied' });
-      }
-    });
-
-    // Legacy aliases
-    socket.on('join-room', (roomId: string) => joinRoomInternal(roomId));
-    socket.on('leave-room', () => leaveRoomInternal());
-    socket.on('yjs-leave-room', () => leaveRoomInternal());
-
-    // Presence
-    socket.on('room:presence', (roomId: string) => {
-      io.to(roomId).emit('room:presence', { roomId, users: rosterFor(roomId) });
     });
   });
 }
