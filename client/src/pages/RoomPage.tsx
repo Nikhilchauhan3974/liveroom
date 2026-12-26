@@ -856,7 +856,7 @@ export default function RoomPage() {
           </section>
 
           {/* Sidebar (35%) */}
-          <aside className="flex min-h-0 flex-col bg-s slate-900/40">
+          <aside className="flex min-h-0 flex-col bg-slate-900/40">
             {/* Video tiles */}
             <div className="grid grid-cols-2 gap-2 border-b border-slate-800 p-3">
               <div className="relative aspect-video overflow-hidden rounded-xl bg-s slate-800/80 shadow-inner">
@@ -868,7 +868,7 @@ export default function RoomPage() {
                     role={isInterviewer ? 'Interviewer' : 'Candidate'}
                   />
                 )
-                <span className="absolute bottom-1 left-1 rounded bg-s slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                <span className="absolute bottom-1 left-1 rounded bg-slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
                   You {isInterviewer ? '· Interviewer' : '· Candidate'}
                 </span>
               </div>
@@ -879,7 +879,7 @@ export default function RoomPage() {
                   active={remoteVideoActive}
                   label={remote?.name || remote?.role || 'Peer'}
                 />
-                <span className="absolute bottom-1 left-1 rounded bg-s slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                <span className="absolute bottom-1 left-1 rounded bg-slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
                   {remote ? remote.name || remote.role || 'Peer' : '—'}
                 </span>
                 {remoteVideoActive && (
