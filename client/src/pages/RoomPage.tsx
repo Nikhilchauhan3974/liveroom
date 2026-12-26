@@ -884,7 +884,7 @@ export default function RoomPage() {
                 </span>
                 {remoteVideoActive && (
                   <span
-                    className={`absolute right-1 top-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${ sharing ? 'bg-emerald-500/80 text-slate-950' : 'bg-s slate-950/70 text-emerald-300' }`}
+                    className={`absolute right-1 top-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${sharing ? 'bg-emerald-500/80 text-slate-950' : 'bg-s slate-950/70 text-emerald-300'}`}
                   >
                     {sharing ? 'Sharing' : 'Live'}
                   </span>
