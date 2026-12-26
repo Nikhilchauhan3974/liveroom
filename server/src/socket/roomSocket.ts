@@ -5,12 +5,15 @@ import {
 } from '../services/room.service';
 
 /**
- * Room-scoped Socket.IO events — chat, presence, code-language, timer relay.
+ * Room-scoped Socket.IO events — chat, presence, code, WebRTC signaling, timer.
  *
  * The Yjs CRDT half lives in yjsSocket.ts. It finds the active room doc via
  * `socket.data.room`, which the join handlers here set on both the modern
  * (`room:join`) and legacy (`join-room`, emitted by the editor component)
  * entry points.
+ *
+ * WebRTC (P2P video/audio): the server NEVER touches media — it only
+ * relays signaling (offer/answer/ICE) between the two sockets in a room.
  */
 
 /** The shape of socket.data this handler maintains (user set by initSocket). */
@@ -21,6 +24,11 @@ interface SocketDataShape {
   [key: string]: unknown;
 }
 
+/** Minimal cached permission check result for a room. */
+interface RoomGuard {
+  allowed: boolean;
+}
+
 export function initRoomSocket(io: Server) {
   io.on('connection', (socket: Socket) => {
     // The handshake is already authenticated: socket.data.user is { id, role, email }
@@ -29,6 +37,40 @@ export function initRoomSocket(io: Server) {
 
     // Local state for the socket session
     let currentRoomId: string | null = null;
+
+    // Per-session permission cache (roomId → allowed) so high-frequency events
+    // (debounced code updates, ICE candidates, signaling) don't hit Supabase
+    // on every message.
+    const guardCache = new Map<string, RoomGuard>();
+
+    /** Cached participation check for high-frequency events. */
+    const canAccess = async (roomId: string): Promise<RoomGuard> => {
+      const cached = guardCache.get(roomId);
+      if (cached) return cached;
+
+      const { data: room, error: roomError } = await supabase
+        .from('rooms')
+        .select('*')
+        .eq('id', roomId)
+        .single();
+
+      if (roomError || !room) return { allowed: false };
+
+      const result = assertParticipant(room, user.id, user.email);
+      const guard: RoomGuard = { allowed: result.allowed };
+
+      // Auto-add (email matched allowedEmails) — persist once per session.
+      if (result.autoAdded) {
+        const parts = Array.isArray(room.participants) ? room.participants : [];
+        await supabase
+          .from('rooms')
+          .update({ participants: parts.includes(user.id) ? parts : [...parts, user.id] })
+          .eq('id', roomId);
+      }
+
+      guardCache.set(roomId, guard);
+      return guard;
+    };
 
     // Enrich this session with the user's display name (used by the roster
     // so presence broadcasts show names, not just ids). Fire-and-forget:
@@ -84,6 +126,12 @@ export function initRoomSocket(io: Server) {
       return leaving;
     };
 
+    /** Tell everyone else in the room that this user left (presence + WebRTC). */
+    const broadcastLeave = (roomId: string) => {
+      io.to(roomId).emit('room:presence', { roomId, users: rosterFor(roomId) });
+      socket.to(roomId).emit('webrtc:leave', { roomId, userId: user.id });
+    };
+
     /** Shared join logic: check participation, auto-add, join + broadcast. */
     const performRoomJoin = async (
       roomId: string,
@@ -135,7 +183,7 @@ export function initRoomSocket(io: Server) {
     // Leave a room.
     socket.on('room:leave', () => {
       const leaving = leaveRoomInternal();
-      if (leaving) io.to(leaving).emit('room:presence', { roomId: leaving, users: rosterFor(leaving) });
+      if (leaving) broadcastLeave(leaving);
     });
 
     // Legacy join-room — emitted by the Yjs editor component. It carries the
@@ -154,19 +202,17 @@ export function initRoomSocket(io: Server) {
     // Legacy leave aliases (the editor emits yjs-leave-room on unmount).
     socket.on('leave-room', () => {
       const leaving = leaveRoomInternal();
-      if (leaving) io.to(leaving).emit('room:presence', { roomId: leaving, users: rosterFor(leaving) });
+      if (leaving) broadcastLeave(leaving);
     });
     socket.on('yjs-leave-room', () => {
       const leaving = leaveRoomInternal();
-      if (leaving) io.to(leaving).emit('room:presence', { roomId: leaving, users: rosterFor(leaving) });
+      if (leaving) broadcastLeave(leaving);
     });
 
     // --- Cleanup: drop presence when this socket leaves the app entirely.
     socket.on('disconnect', () => {
       const leaving = leaveRoomInternal();
-      if (leaving) {
-        io.to(leaving).emit('room:presence', { roomId: leaving, users: rosterFor(leaving) });
-      }
+      if (leaving) broadcastLeave(leaving);
     });
 
     // Chat history on (re)connect
@@ -195,7 +241,6 @@ export function initRoomSocket(io: Server) {
           const trimmed = typeof text === 'string' ? text.trim().slice(0, 5000) : '';
           if (!trimmed) return ack?.({ ok: false, error: 'Empty message' });
 
-          // Check room exists and user is participant via Supabase
           const { data: room, error: roomError } = await supabase
             .from('rooms')
             .select('*')
@@ -256,45 +301,43 @@ export function initRoomSocket(io: Server) {
       },
     );
 
-    // Code: update — persist the shared buffer to the room row (the live
-    // collaborative edits travel over the Yjs relay, not this event).
+    // Code: update — the lightweight fallback channel. The debounced full-text
+    // payload is persisted to the room row (survives Yjs doc reloads) and
+    // fanned out to the other socket so code always syncs even if the Yjs
+    // relay is a beat behind. No per-message Supabase checks: participation
+    // is validated once and cached per session.
     socket.on(
       'code:update',
-      async (payload: { roomId: string; code: string }, ack?: (r: { ok: boolean; error?: string }) => void) => {
+      async (
+        payload: { roomId: string; code?: string; language?: string },
+        ack?: (r: { ok: boolean; error?: string }) => void,
+      ) => {
         try {
-          const { roomId, code } = payload ?? ({} as { roomId: string; code: string });
-          const value = typeof code === 'string' ? code : '';
+          const { roomId } = payload ?? ({} as { roomId: string });
+          if (!/^[\w-]{1,64}$/.test(String(roomId ?? ''))) return;
 
-          const { data: room, error: roomError } = await supabase
-            .from('rooms')
-            .select('*')
-            .eq('id', roomId)
-            .single();
-
-          if (roomError || !room) return;
-
-          const authResult = assertParticipant(room, user.id, user.email);
-          if (!authResult.allowed) {
+          const guard = await canAccess(roomId);
+          if (!guard.allowed) {
             ack?.({ ok: false, error: 'Permission denied' });
             return;
           }
 
-          if (authResult.autoAdded) {
-            const parts = Array.isArray(room.participants) ? room.participants : [];
-            await supabase
-              .from('rooms')
-              .update({ participants: parts.includes(user.id) ? parts : [...parts, user.id] })
-              .eq('id', roomId);
+          const patch: { code?: string; language?: string } = {};
+          if (typeof payload?.code === 'string') patch.code = payload.code.slice(0, 200_000);
+          if (typeof payload?.language === 'string' && payload.language) patch.language = payload.language;
+
+          if (patch.code !== undefined || patch.language !== undefined) {
+            await supabase.from('rooms').update(patch).eq('id', roomId);
           }
 
-          const { error: updateError } = await supabase
-            .from('rooms')
-            .update({ code: value })
-            .eq('id', roomId);
-
-          if (updateError) throw updateError;
-
-          socket.to(roomId).emit('code:update', { roomId, code: value });
+          // Relay to the other socket(s) in the room (the sender sees its own
+          // local state already; only the peer needs the update).
+          socket.to(roomId).emit('code:update', {
+            roomId,
+            code: patch.code ?? '',
+            language: patch.language,
+            userId: user.id,
+          });
           ack?.({ ok: true });
         } catch (err) {
           console.error('[socket] code:update error:', err);
@@ -310,35 +353,13 @@ export function initRoomSocket(io: Server) {
         try {
           const { roomId, language } = payload ?? ({} as { roomId: string; language: string });
 
-          const { data: room, error: roomError } = await supabase
-            .from('rooms')
-            .select('*')
-            .eq('id', roomId)
-            .single();
-
-          if (roomError || !room) return;
-
-          const authResult = assertParticipant(room, user.id, user.email);
-          if (!authResult.allowed) {
+          const guard = await canAccess(roomId);
+          if (!guard.allowed) {
             ack?.({ ok: false, error: 'Permission denied' });
             return;
           }
 
-          if (authResult.autoAdded) {
-            const parts = Array.isArray(room.participants) ? room.participants : [];
-            await supabase
-              .from('rooms')
-              .update({ participants: parts.includes(user.id) ? parts : [...parts, user.id] })
-              .eq('id', roomId);
-          }
-
-          const { error: updateError } = await supabase
-            .from('rooms')
-            .update({ language })
-            .eq('id', roomId);
-
-          if (updateError) throw updateError;
-
+          await supabase.from('rooms').update({ language }).eq('id', roomId);
           socket.to(roomId).emit('code:language', { roomId, language });
           ack?.({ ok: true });
         } catch (err) {
@@ -347,6 +368,55 @@ export function initRoomSocket(io: Server) {
         }
       },
     );
+
+    // --- WebRTC signaling relay (P2P media; server only forwards).
+    //
+    // The browser creates an RTCPeerConnection, adds its local tracks, and
+    // offers/answers over these events. The server verifies participation
+    // (cached) and relays the signal to the OTHER socket(s) in the room —
+    // never to the sender, never inspecting SDP/candidates.
+    const relaySignal = (
+      event: 'webrtc:offer' | 'webrtc:answer' | 'webrtc:ice-candidate' | 'webrtc:ready',
+    ) => {
+      socket.on(event, async (payload: Record<string, unknown>) => {
+        try {
+          const roomId = typeof payload?.roomId === 'string' ? payload.roomId : '';
+          if (!/^[\w-]{1,64}$/.test(roomId)) return;
+
+          const guard = await canAccess(roomId);
+          if (!guard.allowed) return;
+
+          const { sdp, candidate, ...rest } = payload;
+          socket.to(roomId).emit(event, {
+            ...rest,
+            from: user.id,
+            fromName: String((socket.data as SocketDataShape).name ?? ''),
+            ...(sdp !== undefined ? { sdp } : {}),
+            ...(candidate !== undefined ? { candidate } : {}),
+          });
+        } catch (err) {
+          console.error(`[socket] ${event} error:`, err);
+        }
+      });
+    };
+
+    relaySignal('webrtc:offer');
+    relaySignal('webrtc:answer');
+    relaySignal('webrtc:ice-candidate');
+    relaySignal('webrtc:ready');
+
+    // Explicit "I'm leaving WebRTC" — tell peers to close their connections.
+    socket.on('webrtc:leave', async (payload: { roomId?: string }) => {
+      try {
+        const roomId = typeof payload?.roomId === 'string' ? payload.roomId : currentRoomId ?? '';
+        if (!roomId) return;
+        const guard = await canAccess(roomId);
+        if (!guard.allowed) return;
+        socket.to(roomId).emit('webrtc:leave', { roomId, userId: user.id });
+      } catch (err) {
+        console.error('[socket] webrtc:leave error:', err);
+      }
+    });
 
     // Timer: update — interviewer-only controls, broadcast to the whole room.
     // Clients send either a flat payload ({ roomId, isRunning, ... }) or the
@@ -433,17 +503,8 @@ export function initRoomSocket(io: Server) {
     // Presence ping — any participant can request the current roster.
     socket.on('room:presence', async (roomId: string) => {
       try {
-        const { data: room, error: roomError } = await supabase
-          .from('rooms')
-          .select('*')
-          .eq('id', roomId)
-          .single();
-
-        if (roomError || !room) return;
-
-        const authResult = assertParticipant(room, user.id, user.email);
-        if (!authResult.allowed) return;
-
+        const guard = await canAccess(roomId);
+        if (!guard.allowed) return;
         io.to(roomId).emit('room:presence', { roomId, users: rosterFor(roomId) });
       } catch (err) {
         console.error('[socket] room:presence error:', err);

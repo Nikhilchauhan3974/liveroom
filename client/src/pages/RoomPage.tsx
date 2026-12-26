@@ -58,6 +58,12 @@ const MEDIA_PILL: Record<MediaStatus, string> = {
   denied: 'border-rose-500/40 bg-rose-500/10 text-rose-300',
 };
 
+/** Public STUN servers for P2P candidate gathering (no TURN needed in-betweeen
+ *  browsers on the same LAN / most public networks). */
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }],
+};
+
 const fmtTime = (iso?: string | null): string => {
   if (!iso) return '';
   const d = new Date(iso);
@@ -180,6 +186,17 @@ export default function RoomPage() {
   const streamRef = useRef<MediaStream | null>(null);
   const notesTimer = useRef<number | undefined>(undefined);
 
+  // WebRTC state (lives in refs — re-created lazily, survives re-renders).
+  const pcRef = useRef<RTCPeerConnection | null>(null);
+  const videoSenderRef = useRef<RTCRtpSender | null>(null);
+  const audioSenderRef = useRef<RTCRtpSender | null>(null);
+  const activeVideoTrackRef = useRef<MediaStreamTrack | null>(null);
+  const remoteVideoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const isOffererRef = useRef(false);
+  const webrtcNegotiatedRef = useRef(false);
+  const screenShareStreamRef = useRef<MediaStream | null>(null);
+
   /* ── State ───────────────────────────────────────────────────────────────── */
   const [room, setRoom] = useState<RoomDetail | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -201,6 +218,10 @@ export default function RoomPage() {
   const [notes, setNotes] = useState('');
   const [rating, setRating] = useState(0);
   const [notesSaved, setNotesSaved] = useState(false);
+
+  // WebRTC UI state.
+  const [sharing, setSharing] = useState(false);
+  const [remoteVideoActive, setRemoteVideoActive] = useState(false);
 
   /* ── Derived ─────────────────────────────────────────────────────────────── */
   const isInterviewer = useMemo(() => {
@@ -352,9 +373,18 @@ export default function RoomPage() {
   const handleLeave = useCallback(() => {
     if (roomId) {
       const socket = getSocket();
+      socket.emit('webrtc:leave', { roomId });
       socket.emit('room:leave', roomId);
       socket.emit('yjs-leave-room', roomId);
     }
+    // Tear down WebRTC (peers receive `webrtc:leave` via the server relay).
+    pcRef.current?.close();
+    pcRef.current = null;
+    webrtcNegotiatedRef.current = false;
+    isOffererRef.current = false;
+    pendingIceRef.current = [];
+    screenShareStreamRef.current?.getVideoTracks().forEach((t) => t.stop());
+    screenShareStreamRef.current = null;
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
     navigate('/');
@@ -378,6 +408,219 @@ export default function RoomPage() {
     },
     [roomId],
   );
+
+  /* ── WebRTC P2P video/audio (signaling relayed by the server) ───────────── */
+  /** Lazily create the RTCPeerConnection, attach local tracks (or run
+   *  recvonly when the local browser has no camera), wire up ICE + ontrack. */
+  const ensurePc = useCallback((): RTCPeerConnection => {
+    if (pcRef.current) return pcRef.current;
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    pcRef.current = pc;
+
+    // Outgoing tracks: active video (camera or screen-share) + mic, if any.
+    const localStream = streamRef.current;
+    const videoTrack = activeVideoTrackRef.current ?? localStream?.getVideoTracks()[0] ?? null;
+    const audioTrack = localStream?.getAudioTracks()[0] ?? null;
+    const carrier = localStream ?? (videoTrack ? new MediaStream([videoTrack]) : undefined);
+    if (videoTrack && carrier) {
+      videoSenderRef.current = pc.addTrack(videoTrack, carrier);
+    }
+    if (audioTrack && carrier) {
+      audioSenderRef.current = pc.addTrack(audioTrack, carrier);
+    }
+    // Always be able to RECEIVE even with no local media (recvonly fallback).
+    pc.addTransceiver('video', { direction: 'recvonly' });
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && roomId) {
+        getSocket().emit('webrtc:ice-candidate', {
+          roomId,
+          candidate: ev.candidate.toJSON(),
+        });
+      }
+    };
+
+    pc.ontrack = (ev) => {
+      const stream = ev.streams[0];
+      if (stream && remoteVideoRef.current) {
+        remoteVideoRef.current.srcObject = stream;
+        setRemoteVideoActive(true);
+      }
+    };
+
+    return pc;
+  }, [roomId]);
+
+  /** Create the offer. */
+  const createOffer = useCallback(async () => {
+    const pc = ensurePc();
+    isOffererRef.current = true;
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      getSocket().emit('webrtc:offer', { roomId, sdp: offer });
+    } catch (err) {
+      console.error('[webrtc] createOffer failed:', err);
+      isOffererRef.current = false;
+    }
+  }, [ensurePc, roomId]);
+
+  /** Who initiates the call? Deterministic rule so both sides agree without
+   *  racing (glare): the room owner/interviewer offers; otherwise the
+   *  participant with the higher userId offers. */
+  const shouldOffer = useMemo(() => {
+    if (!room || !user) return false;
+    const remote = safePresence.find((p) => p.id !== user.id);
+    if (!remote) return false;
+    if (user.id === room.ownerId) return true;
+    if (remote.role === 'interviewer' && user.role !== 'interviewer') return false;
+    return remote.id > user.id;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [room, user, safePresence]);
+
+  // Socket-driven WebRTC signaling (offer/answer/ICE/leave).
+  useEffect(() => {
+    const socket = getSocket();
+
+    const onOffer = async (payload: { roomId?: string; sdp?: RTCSessionDescriptionInit; from?: string }) => {
+      if (payload?.roomId !== roomId || !payload.sdp) return;
+      try {
+        const pc = ensurePc();
+        isOffererRef.current = false;
+        await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        // Flush ICE candidates queued before the remote description landed.
+        for (const c of pendingIceRef.current) {
+          await pc.addIceCandidate(c as RTCIceCandidateInit).catch(() => {});
+        }
+        pendingIceRef.current = [];
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        socket.emit('webrtc:answer', { roomId, sdp: answer });
+      } catch (err) {
+        console.error('[webrtc] offer handling failed:', err);
+      }
+    };
+
+    const onAnswer = async (payload: { roomId?: string; sdp?: RTCSessionDescriptionInit }) => {
+      if (payload?.roomId !== roomId || !payload.sdp) return;
+      const pc = pcRef.current;
+      if (!pc) return;
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        for (const c of pendingIceRef.current) {
+          await pc.addIceCandidate(c as RTCIceCandidateInit).catch(() => {});
+        }
+        pendingIceRef.current = [];
+      } catch (err) {
+        console.error('[webrtc] answer handling failed:', err);
+      }
+    };
+
+    const onIce = async (payload: { roomId?: string; candidate?: unknown }) => {
+      if (payload?.roomId !== roomId || !payload.candidate) return;
+      const candidate = payload.candidate as RTCIceCandidateInit;
+      const pc = pcRef.current;
+      if (!pc) {
+        pendingIceRef.current.push(candidate);
+        return;
+      }
+      if (pc.remoteDescription) {
+        await pc.addIceCandidate(candidate).catch(() => {});
+      } else {
+        pendingIceRef.current.push(candidate);
+      }
+    };
+
+    const onPeerLeave = () => {
+      // The other side disconnected — tear down so a fresh join can
+      // renegotiate cleanly.
+      pcRef.current?.close();
+      pcRef.current = null;
+      webrtcNegotiatedRef.current = false;
+      isOffererRef.current = false;
+      pendingIceRef.current = [];
+      if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
+      setRemoteVideoActive(false);
+    };
+
+    socket.on('webrtc:offer', onOffer);
+    socket.on('webrtc:answer', onAnswer);
+    socket.on('webrtc:ice-candidate', onIce);
+    socket.on('webrtc:leave', onPeerLeave);
+
+    return () => {
+      socket.off('webrtc:offer', onOffer);
+      socket.off('webrtc:answer', onAnswer);
+      socket.off('webrtc:ice-candidate', onIce);
+      socket.off('webrtc:leave', onPeerLeave);
+    };
+  }, [roomId, ensurePc]);
+
+  // Initiate the call once we're connected and we're the deterministic offerer.
+  useEffect(() => {
+    if (!shouldOffer || !connected) return;
+    if (webrtcNegotiatedRef.current) return;
+    webrtcNegotiatedRef.current = true;
+    void createOffer();
+  }, [shouldOffer, connected, createOffer]);
+
+  /** Announce readiness (server relays to the room). */
+  useEffect(() => {
+    if (!joined) return;
+    getSocket().emit('webrtc:ready', { roomId });
+  }, [joined, roomId]);
+
+  /** Screen share: getDisplayMedia → replace the outgoing video track on the
+   *  RTCPeerConnection sender (peers keep the same stream — no renegotiation).
+   *  Toggling off (or the browser's own "Stop sharing" button) restores cam. */
+  const toggleScreenShare = useCallback(async () => {
+    if (!sharing) {
+      try {
+        if (!navigator.mediaDevices?.getDisplayMedia) throw new Error('getDisplayMedia unavailable');
+        const screen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        screenShareStreamRef.current = screen;
+        const screenVideo = screen.getVideoTracks()[0];
+        if (!screenVideo) return;
+        activeVideoTrackRef.current = screenVideo;
+
+        // Make sure a video sender exists (create the connection if needed).
+        ensurePc();
+        const pc = pcRef.current!;
+        const sender = videoSenderRef.current ?? pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) {
+          videoSenderRef.current = sender;
+          await sender.replaceTrack(screenVideo);
+        }
+        // The browser's own "Stop sharing" button ends the track.
+        screenVideo.onended = () => {
+          setSharing(false);
+          screenShareStreamRef.current = null;
+          const camTrack = streamRef.current?.getVideoTracks()[0] ?? null;
+          activeVideoTrackRef.current = camTrack;
+          const pc2 = pcRef.current;
+          const sender2 = videoSenderRef.current ?? pc2?.getSenders().find((s) => s.track?.kind === 'video');
+          if (pc2 && sender2) sender2.replaceTrack(camTrack).catch(() => {});
+        };
+        setSharing(true);
+      } catch (err) {
+        console.error('[webrtc] getDisplayMedia failed:', err);
+      }
+    } else {
+      // Stop sharing — restore the camera track on the same sender.
+      screenShareStreamRef.current?.getVideoTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      screenShareStreamRef.current = null;
+      setSharing(false);
+      const camTrack = streamRef.current?.getVideoTracks()[0] ?? null;
+      activeVideoTrackRef.current = camTrack;
+      const pc = pcRef.current;
+      const sender = videoSenderRef.current ?? pc?.getSenders().find((s) => s.track?.kind === 'video');
+      if (pc && sender) sender.replaceTrack(camTrack).catch(() => {});
+    }
+  }, [sharing, ensurePc]);
 
   /* ── Notes auto-save (interviewer only, debounced) ───────────────────────── */
   const changeNotes = useCallback((value: string) => {
@@ -613,20 +856,23 @@ export default function RoomPage() {
               </div>
 
               <div className="relative aspect-video overflow-hidden rounded-xl bg-slate-800/80 shadow-inner">
-                {remote ? (
-                  <AvatarPlaceholder
-                    label={remote.name || remote.role || 'Peer'}
-                    role={remote.role ? `Peer · ${remote.role}` : 'Peer'}
-                  />
-                ) : (
-                  <div className="flex h-full flex-col items-center justify-center gap-1 text-slate-600">
-                    <Monitor className="h-5 w-5" />
-                    <span className="text-[10px]">Waiting for peer…</span>
-                  </div>
-                )}
+                <RemoteVideoTile
+                  videoRef={remoteVideoRef}
+                  active={remoteVideoActive}
+                  label={remote?.name || remote?.role || 'Peer'}
+                />
                 <span className="absolute bottom-1 left-1 rounded bg-slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
                   {remote ? remote.name || remote.role || 'Peer' : '—'}
                 </span>
+                {remoteVideoActive && (
+                  <span
+                    className={`absolute right-1 top-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                      sharing ? 'bg-emerald-500/80 text-slate-950' : 'bg-slate-950/70 text-emerald-300'
+                    }`}
+                  >
+                    {sharing ? 'Sharing' : 'Live'}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -651,10 +897,15 @@ export default function RoomPage() {
                 {camOn ? 'Stop cam' : 'Start cam'}
               </button>
               <button
-                title="Screen share (coming soon)"
-                className="flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-400 transition hover:bg-slate-700"
+                onClick={() => void toggleScreenShare()}
+                title={sharing ? 'Stop sharing screen' : 'Share your screen'}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                  sharing
+                    ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
+                    : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+                }`}
               >
-                <Monitor className="h-3.5 w-3.5" /> Share
+                <Monitor className="h-3.5 w-3.5" /> {sharing ? 'Stop share' : 'Share'}
               </button>
             </div>
 
@@ -724,6 +975,39 @@ function LocalVideoTile({ streamRef }: { streamRef: React.MutableRefObject<Media
     if (ref.current && streamRef.current) ref.current.srcObject = streamRef.current;
   });
   return <video ref={ref} autoPlay playsInline muted className="h-full w-full object-cover" />;
+}
+
+/** Remote peer video — always rendered so the stream has a target the moment
+ *  WebRTC delivers it; shows a placeholder until a remote stream arrives. */
+function RemoteVideoTile({
+  videoRef,
+  active,
+  label,
+}: {
+  videoRef: React.MutableRefObject<HTMLVideoElement | null>;
+  active: boolean;
+  label: string;
+}) {
+  const innerRef = useRef<HTMLVideoElement>(null);
+  // Keep the shared ref (used by the WebRTC ontrack handler) pointing at the
+  // mounted element so remote streams can be attached any time.
+  useEffect(() => {
+    videoRef.current = innerRef.current;
+    return () => {
+      videoRef.current = null;
+    };
+  }, [videoRef]);
+
+  return active ? (
+    <video ref={innerRef} autoPlay playsInline className="h-full w-full object-contain" />
+  ) : (
+    <div className="flex h-full flex-col items-center justify-center gap-1.5 text-slate-500">
+      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-700 text-sm font-bold text-slate-300">
+        {safeInitial(label, '?')}
+      </span>
+      <span className="text-[10px]">{label} — waiting for video…</span>
+    </div>
+  );
 }
 
 function AvatarPlaceholder({ label, role }: { label: string; role: string }) {

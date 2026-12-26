@@ -119,12 +119,64 @@ export default function CollabEditor({ roomId, userId, userName, initialLanguage
     }
     socket.on('code:language', onCodeLanguage);
 
+    /**
+     * Lightweight fallback channel: when Yjs is a beat behind (or the doc
+     * was just loaded from the server), the peer's debounced FULL code text
+     * lands here. Applied through the shared Monaco model so the y-monaco
+     * binding keeps every remote cursor/selection anchored correctly —
+     * we never replace the model or touch the local cursor.
+     */
+    let applyingRemoteCode = false;
+    function onRemoteCode(payload: { roomId?: string; code?: string; language?: string }) {
+      if (disposed || payload?.roomId !== roomId || typeof payload.code !== 'string') return;
+      if (payload.code === ytext.toString()) return; // already converged via CRDT
+      applyingRemoteCode = true;
+      try {
+        if (payload.language && payload.language !== model.getLanguageId()) {
+          monaco.editor.setModelLanguage(model, payload.language);
+        }
+        model.setValue(payload.code);
+      } finally {
+        // Short lock so the binding's resulting doc update isn't re-emitted
+        // back over the wire (the origin check below handles the Y-side).
+        applyingRemoteCode = false;
+      }
+    }
+    socket.on('code:update', onRemoteCode);
+
+    /**
+     * Debounced (~100ms) full-text mirror of local edits over `code:update`.
+     * This guarantees code always syncs even if the Yjs handshake is still
+     * in flight. The server persists it to the room row and relays it to
+     * the other socket; both paths converge on the same text, so the CRDT
+     * merge later is a no-op.
+     */
+    let codeSyncTimer: ReturnType<typeof setTimeout> | null = null;
+    function scheduleCodeSync() {
+      if (codeSyncTimer) clearTimeout(codeSyncTimer);
+      codeSyncTimer = setTimeout(() => {
+        codeSyncTimer = null;
+        if (disposed || !socket.connected) return;
+        socket.emit('code:update', {
+          roomId,
+          code: ytext.toString(),
+          language: model.getLanguageId(),
+        });
+      }, 100);
+    }
+
     /** Push every locally-made Y update to the room. */
     function onDocUpdate(update: Uint8Array, origin: unknown) {
       // origin !== 'local' means we just APPLIED a remote/sync update;
       // re-emitting it would loop. Only local edits travel the wire.
       if (origin !== 'local') return;
+      // Suppress while we're applying the peer's fallback text locally —
+      // otherwise we'd bounce the same code back to them (infinite loop).
+      if (applyingRemoteCode) return;
       if (socket.connected) socket.emit('sync-update', update);
+      // Mirror local edits over the fallback channel too (debounced), so
+      // the peer sees text even before the Yjs handshake has converged.
+      scheduleCodeSync();
     }
     doc.on('update', onDocUpdate);
 
@@ -215,6 +267,9 @@ export default function CollabEditor({ roomId, userId, userName, initialLanguage
       attachEditor();
       setStatus('syncing');
       handshake();
+      // Seed the fallback channel with the current text so a late-joining
+      // peer converges fast even before the Yjs handshake completes.
+      scheduleCodeSync();
     });
 
     // ---- Reconnection: socket.io reconnects automatically (exponential
@@ -235,8 +290,10 @@ export default function CollabEditor({ roomId, userId, userName, initialLanguage
 
     return () => {
       disposed = true;
+      if (codeSyncTimer) clearTimeout(codeSyncTimer);
       socket.emit('yjs-leave-room', roomId);
       socket.off('sync-update', onSyncUpdate);
+      socket.off('code:update', onRemoteCode);
       socket.off('awareness-update', onAwarenessUpdate);
       socket.off('code:language', onCodeLanguage);
       awareness.off('change', onAwarenessChange);
@@ -281,7 +338,7 @@ export default function CollabEditor({ roomId, userId, userName, initialLanguage
                     : 'animate-pulse bg-amber-400'
               }`}
             />
-            {status === 'live' ? 'Live' : status === 'offline' ? 'Reconnecting…' : 'Syncing…'}
+            {status === 'live' ? 'Synced' : status === 'offline' ? 'Reconnecting…' : 'Syncing…'}
           </span>
         </div>
         {/* Presence: who else is here, with their cursor color. */}
