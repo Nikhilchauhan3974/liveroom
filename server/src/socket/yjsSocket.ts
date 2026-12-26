@@ -2,6 +2,7 @@ import type { Server } from 'socket.io';
 import * as Y from 'yjs';
 import { supabase } from '../db';
 import { persistYDocument, loadYDocument } from '../services/yjs.service';
+import { assertParticipant, mapRoomSupabaseToTs } from '../services/room.service';
 
 /**
  * Normalize a Socket.IO binary payload to a Uint8Array.
@@ -54,11 +55,18 @@ export function initYjsSocket(io: Server) {
 
   io.on('connection', (socket) => {
     // --- sync-step-1: one-shot handshake.
+    // CRITICAL: always call reply(). The client only flips its editor to
+    // "Synced" when this ack fires — a silent return leaves it stuck on
+    // "Syncing…" / "Waiting for peer…" forever.
     socket.on(
       'sync-step-1',
       async (rawVector: unknown, reply: (u: Uint8Array) => void) => {
         const roomId = roomOf(socket);
-        if (!roomId) return;
+        if (!roomId) {
+          console.warn('[yjs] sync-step-1: socket has no room yet — replying empty');
+          reply(new Uint8Array(0));
+          return;
+        }
         try {
           const { data: room, error } = await supabase
             .from('rooms')
@@ -66,22 +74,38 @@ export function initYjsSocket(io: Server) {
             .eq('id', roomId)
             .single();
 
-          if (error || !room) return;
-
           const userId = socket.data?.user?.id;
-          const isParticipant =
-            room.owner_id === userId ||
-            room.candidate_id === userId ||
-            (Array.isArray(room.participants) && room.participants.includes(userId));
+          const userEmail = socket.data?.user?.email;
 
-          if (!isParticipant) return;
+          if (error || !room || !userId) {
+            // Room row missing / not yet joined — give the client an empty
+            // update so its handshake completes instead of hanging.
+            console.warn('[yjs] sync-step-1: room unavailable, replying empty', error?.message);
+            reply(new Uint8Array(0));
+            return;
+          }
+
+          // Same participation rule as roomSocket (auto-add by email
+          // allowed there already; here we just verify).
+          const mapped = mapRoomSupabaseToTs(room);
+          const authResult = assertParticipant(mapped, userId, userEmail);
+          if (!authResult.allowed) {
+            console.warn(`[yjs] sync-step-1: ${userId} is not a participant of ${roomId}`);
+            reply(new Uint8Array(0));
+            return;
+          }
 
           const doc = await getDoc(roomId);
           const vector = toUint8Array(rawVector);
           const missing = Y.encodeStateAsUpdate(doc, vector ?? undefined);
+          console.info(
+            `[yjs] sync-step-1: ${roomId} — replying with ${missing.byteLength} bytes for user ${userId}`,
+          );
           reply(missing);
         } catch (err) {
           console.error('[yjs] sync-step-1 error:', err);
+          // Even on error, unblock the client.
+          reply(new Uint8Array(0));
         }
       },
     );

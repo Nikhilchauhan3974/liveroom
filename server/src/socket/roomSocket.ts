@@ -91,7 +91,9 @@ export function initRoomSocket(io: Server) {
       }
     })();
 
-    // Roster: list connected users' ids + roles + names for a room.
+    // Roster: list connected users' ids + roles + names + SOCKET ids for a
+    // room. The socket id is what the client uses for the deterministic
+    // WebRTC offerer rule (mySocketId < peerSocketId).
     const rosterFor = (roomId: string) => {
       const socketsInRoom = io.sockets.adapter.rooms.get(roomId) ?? new Set<string>();
       return Array.from(socketsInRoom)
@@ -103,9 +105,12 @@ export function initRoomSocket(io: Server) {
             id: u.id,
             role: u.role ?? '',
             name: String((sock?.data as SocketDataShape | undefined)?.name ?? ''),
+            socketId,
           };
         })
-        .filter((x): x is { id: string; role: string; name: string } => x !== null);
+        .filter(
+          (x): x is { id: string; role: string; name: string; socketId: string } => x !== null,
+        );
     };
 
     const joinRoomInternal = (roomId: string) => {

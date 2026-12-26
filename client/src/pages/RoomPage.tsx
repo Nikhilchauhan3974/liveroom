@@ -25,14 +25,13 @@ import Timer from '../components/Timer';
    Local types + helpers
 ──────────────────────────────────────────────────────────────────────────────── */
 
-type MediaStatus = 'checking' | 'allowed' | 'denied';
-type SideTab = 'chat' | 'timer' | 'notes';
-
 /** What the socket roster gives us per seat. */
 interface PresenceSeat {
   id: string;
   role?: string;
   name?: string;
+  /** Socket.IO connection id — used for the deterministic WebRTC offerer rule. */
+  socketId?: string;
 }
 
 /** The server's room payload is a superset of the client's `Room` type
@@ -85,16 +84,7 @@ interface LobbyProps {
   joinError: string | null;
 }
 
-function PreJoinLobby({
-  room,
-  userName,
-  isInterviewer,
-  mediaStatus,
-  streamRef,
-  requestPermissions,
-  onJoin,
-  joinError,
-}: LobbyProps) {
+function PreJoinLobby({ room, userName, isInterviewer, mediaStatus, streamRef, requestPermissions, onJoin, joinError }: LobbyProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
 
   // Attach the stored stream to the preview <video> (guarded — ref may be null).
@@ -111,7 +101,7 @@ function PreJoinLobby({
   return (
     <div className="flex min-h-screen flex-col items-center justify-center gap-6 bg-slate-950 p-6">
       <div className="flex items-center gap-3 text-slate-400">
-        <Link to="/" className="rounded-lg p-2 transition hover:bg-slate-800">
+        <Link to="/" className="rounded-lg p-2 transition:hover:bg-slate-800">
           <ArrowLeft className="h-5 w-5" />
         </Link>
         <div>
@@ -138,7 +128,7 @@ function PreJoinLobby({
             </p>
             <button
               onClick={() => requestPermissions()}
-              className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+              className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-200 transition:hover:bg-slate-700"
             >
               Retry permissions
             </button>
@@ -178,7 +168,7 @@ function PreJoinLobby({
 ──────────────────────────────────────────────────────────────────────────────── */
 
 export default function RoomPage() {
-  const { user } = useAuth();
+  const { user, token } = useAuth();
   const { roomId = '' } = useParams<{ roomId: string }>();
   const navigate = useNavigate();
 
@@ -196,6 +186,9 @@ export default function RoomPage() {
   const isOffererRef = useRef(false);
   const webrtcNegotiatedRef = useRef(false);
   const screenShareStreamRef = useRef<MediaStream | null>(null);
+
+  // Track our own Socket.IO connection ID for deterministic WebRTC offerer selection.
+  const mySocketIdRef = useRef('');
 
   /* ── State ───────────────────────────────────────────────────────────────── */
   const [room, setRoom] = useState<RoomDetail | null>(null);
@@ -222,6 +215,7 @@ export default function RoomPage() {
   // WebRTC UI state.
   const [sharing, setSharing] = useState(false);
   const [remoteVideoActive, setRemoteVideoActive] = useState(false);
+  const [mySocketId, setMySocketId] = useState('');
 
   /* ── Derived ─────────────────────────────────────────────────────────────── */
   const isInterviewer = useMemo(() => {
@@ -350,6 +344,12 @@ export default function RoomPage() {
     socket.on('chat:message', onChat);
     socket.on('code:language', onLanguage);
 
+    // Track our socket ID for deterministic WebRTC offerer selection.
+    if (socket && socket.id) {
+      mySocketIdRef.current = socket.id;
+      setMySocketId(socket.id);
+    }
+
     return () => {
       socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
@@ -446,6 +446,8 @@ export default function RoomPage() {
       if (stream && remoteVideoRef.current) {
         remoteVideoRef.current.srcObject = stream;
         setRemoteVideoActive(true);
+        // Autoplay the remote video so it renders immediately.
+        remoteVideoRef.current.play().catch(() => {});
       }
     };
 
@@ -468,16 +470,20 @@ export default function RoomPage() {
 
   /** Who initiates the call? Deterministic rule so both sides agree without
    *  racing (glare): the room owner/interviewer offers; otherwise the
-   *  participant with the higher userId offers. */
+   *  participant with the lower socket ID offers (strict socket-id comparison,
+   *  NOT role string). This prevents glare when both peers try to offer simultaneously. */
   const shouldOffer = useMemo(() => {
     if (!room || !user) return false;
     const remote = safePresence.find((p) => p.id !== user.id);
     if (!remote) return false;
     if (user.id === room.ownerId) return true;
     if (remote.role === 'interviewer' && user.role !== 'interviewer') return false;
-    return remote.id > user.id;
+    // Deterministic offerer: the socket with the lower connection ID offers.
+    const remoteSeat = safePresence.find((p) => p.id !== user.id && p.socketId);
+    if (!remoteSeat?.socketId) return false;
+    return mySocketIdRef.current < remoteSeat.socketId;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room, user, safePresence]);
+  }, [room, user, safePresence, mySocketIdRef.current]);
 
   // Socket-driven WebRTC signaling (offer/answer/ICE/leave).
   useEffect(() => {
@@ -573,7 +579,12 @@ export default function RoomPage() {
 
   /** Screen share: getDisplayMedia → replace the outgoing video track on the
    *  RTCPeerConnection sender (peers keep the same stream — no renegotiation).
-   *  Toggling off (or the browser's own "Stop sharing" button) restores cam. */
+   *  Toggling off (or the browser's own "Stop sharing" button) restores cam.
+   *  IMPROVEMENTS:
+   *  - Immediate local preview so sharer sees what they share
+   *  - Fallback: add track fresh if no existing sender
+   *  - Restore camera on track end
+   *  - Emit webrtc:screen-state to remote peer */
   const toggleScreenShare = useCallback(async () => {
     if (!sharing) {
       try {
@@ -591,7 +602,18 @@ export default function RoomPage() {
         if (sender) {
           videoSenderRef.current = sender;
           await sender.replaceTrack(screenVideo);
+        } else {
+          // No existing video sender — add the screen track fresh.
+          pc.addTrack(screenVideo, screen);
         }
+
+        // **IMMEDIATE LOCAL PREVIEW** — so the sharer sees what they're sharing right away.
+        if (videoRef.current) videoRef.current.srcObject = screen;
+
+        // Emit screen state to remote peer
+        const localSocket = getSocket();
+        localSocket.emit('webrtc:screen-state', { roomId, sharing: true });
+
         // The browser's own "Stop sharing" button ends the track.
         screenVideo.onended = () => {
           setSharing(false);
@@ -601,6 +623,10 @@ export default function RoomPage() {
           const pc2 = pcRef.current;
           const sender2 = videoSenderRef.current ?? pc2?.getSenders().find((s) => s.track?.kind === 'video');
           if (pc2 && sender2) sender2.replaceTrack(camTrack).catch(() => {});
+          if (videoRef.current) videoRef.current.srcObject = streamRef.local;
+
+          // Emit screen state off to remote peer
+          localSocket.emit('webrtc:screen-state', { roomId, sharing: false });
         };
         setSharing(true);
       } catch (err) {
@@ -619,6 +645,11 @@ export default function RoomPage() {
       const pc = pcRef.current;
       const sender = videoSenderRef.current ?? pc?.getSenders().find((s) => s.track?.kind === 'video');
       if (pc && sender) sender.replaceTrack(camTrack).catch(() => {});
+      if (videoRef.current) videoRef.current.srcObject = streamRef.current;
+
+      // Emit screen state off to remote peer
+      const localSocket = getSocket();
+      localSocket.emit('webrtc:screen-state', { roomId, sharing: false });
     }
   }, [sharing, ensurePc]);
 
@@ -709,10 +740,10 @@ export default function RoomPage() {
     <ErrorBoundary label="Interview Room">
       <div className="flex h-screen flex-col overflow-hidden bg-slate-950 text-slate-100">
         {/* Top bar */}
-        <header className="flex items-center gap-2 border-b border-slate-800 bg-slate-900/95 px-3 py-2.5">
+        <header className="flex items-center gap-2 border-b border-slate-800 bg-s slate-900/95 px-3 py-2.5">
           <button
             onClick={handleLeave}
-            className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-800"
+            className="rounded-lg p-2 text-slate-400 transition:hover:bg-slate-800"
             title="Leave room"
           >
             <ArrowLeft className="h-4 w-4" />
@@ -725,30 +756,16 @@ export default function RoomPage() {
 
           <div
             className="rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-bold text-emerald-400"
-            title={
-              safePresence.length === 0
-                ? 'Waiting for peers…'
-                : safePresence
-                    .map((p) =>
-                      p.id === user.id
-                        ? 'You'
-                        : p.name
-                          ? `${p.name}${p.role ? ` (${p.role})` : ''}`
-                          : p.role ?? 'Peer'
-                    )
-                    .join(' · ')
-            }
+            title={safePresence.length === 0 ? 'Waiting for peers…' : safePresence.map((p) => p.id === user.id ? 'You' : p.name ? `${p.name}${p.role ? ` (${p.role})` : ''}` : p.role ?? 'Peer').join(' · ')}
           >
             {safePresence.length} online
           </div>
 
           {room.inviteCode && (
             <button
-              onClick={() => {
-                navigator.clipboard?.writeText(room.inviteCode).catch(() => {});
-              }}
+              onClick={() => { navigator.clipboard?.writeText(room.inviteCode).catch(() => {}); }}
               title="Copy invite code"
-              className="hidden rounded-lg bg-slate-800 px-3 py-1 font-mono text-xs text-slate-300 transition hover:bg-slate-700 md:block"
+              className="hidden rounded-lg bg-slate-800 px-3 py-1 font-mono text-xs text-slate-300 transition:hover:bg-slate-700 md:block"
             >
               {room.inviteCode} <Copy className="ml-1 inline h-3 w-3" />
             </button>
@@ -761,7 +778,7 @@ export default function RoomPage() {
 
           <button
             onClick={handleLeave}
-            className="flex items-center gap-1.5 rounded-lg bg-rose-500/80 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-rose-600"
+            className="flex items-center gap-1.5 rounded-lg bg-rose-500/80 px-3 py-1.5 text-xs font-semibold text-white transition:hover:bg-rose-600"
           >
             <LogOut className="h-3.5 w-3.5" /> Leave
           </button>
@@ -775,7 +792,7 @@ export default function RoomPage() {
 
         {/* Candidate: request-start strip */}
         {!isInterviewer && (
-          <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/60 px-4 py-2">
+          <div className="flex items-center justify-between border-b border-slate-800 bg-s slate-900/60 px-4 py-2">
             <p className="text-xs text-slate-400">
               {room.startRequestedByCandidate
                 ? 'You requested to start — the interviewer will begin the interview.'
@@ -784,7 +801,7 @@ export default function RoomPage() {
             {!room.startRequestedByCandidate && (
               <button
                 onClick={requestStart}
-                className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
+                className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition:hover:bg-emerald-400"
               >
                 Request to start
               </button>
@@ -795,12 +812,10 @@ export default function RoomPage() {
         {/* Interviewer: candidate-ready banner */}
         {isInterviewer && room.startRequestedByCandidate && (
           <div className="flex items-center justify-between border-b border-emerald-500/30 bg-emerald-500/10 px-4 py-2">
-            <p className="text-xs font-medium text-emerald-300">
-              The candidate is ready — start the interview timer when you begin.
-            </p>
+            <p className="text-xs font-medium text-emerald-300">The candidate is ready — start the interview timer when you begin.</p>
             <button
               onClick={() => setSideTab('timer')}
-              className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition hover:bg-emerald-400"
+              className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-bold text-slate-950 transition:hover:bg-emerald-400"
             >
               Open timer
             </button>
@@ -811,13 +826,13 @@ export default function RoomPage() {
         <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-3">
           {/* Editor (65%) */}
           <section className="flex min-h-0 flex-col border-b border-slate-800 lg:col-span-2 lg:border-b-0 lg:border-r">
-            <div className="flex items-center justify-between border-b border-slate-800 bg-slate-900/50 px-3 py-2">
+            <div className="flex items-center justify-between border-b border-slate-800 bg-s slate-900/50 px-3 py-2">
               <label className="flex items-center gap-2 text-xs font-medium text-slate-400">
                 Language
                 <select
                   value={language}
                   onChange={(e) => changeLanguage(e.target.value)}
-                  className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 focus:border-emerald-400 focus:outline-none"
+                  className="rounded-md border border-slate-700 bg-s slate-950 px-2 py-1 text-xs text-slate-200 focus:border-emerald-400 focus:outline-none"
                 >
                   <option value="javascript">JavaScript</option>
                   <option value="typescript">TypeScript</option>
@@ -841,34 +856,35 @@ export default function RoomPage() {
           </section>
 
           {/* Sidebar (35%) */}
-          <aside className="flex min-h-0 flex-col bg-slate-900/40">
+          <aside className="flex min-h-0 flex-col bg-s slate-900/40">
             {/* Video tiles */}
             <div className="grid grid-cols-2 gap-2 border-b border-slate-800 p-3">
-              <div className="relative aspect-video overflow-hidden rounded-xl bg-slate-800/80 shadow-inner">
+              <div className="relative aspect-video overflow-hidden rounded-xl bg-s slate-800/80 shadow-inner">
                 {camOn && streamRef.current ? (
                   <LocalVideoTile streamRef={streamRef} />
                 ) : (
-                  <AvatarPlaceholder label={user.name || user.email} role={isInterviewer ? 'Interviewer' : 'Candidate'} />
-                )}
-                <span className="absolute bottom-1 left-1 rounded bg-slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                  <AvatarPlaceholder
+                    label={user.name || user.email}
+                    role={isInterviewer ? 'Interviewer' : 'Candidate'}
+                  />
+                )
+                <span className="absolute bottom-1 left-1 rounded bg-s slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
                   You {isInterviewer ? '· Interviewer' : '· Candidate'}
                 </span>
               </div>
 
-              <div className="relative aspect-video overflow-hidden rounded-xl bg-slate-800/80 shadow-inner">
+              <div className="relative aspect-video overflow-hidden rounded-xl bg-s slate-800/80 shadow-inner">
                 <RemoteVideoTile
                   videoRef={remoteVideoRef}
                   active={remoteVideoActive}
                   label={remote?.name || remote?.role || 'Peer'}
                 />
-                <span className="absolute bottom-1 left-1 rounded bg-slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
+                <span className="absolute bottom-1 left-1 rounded bg-s slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
                   {remote ? remote.name || remote.role || 'Peer' : '—'}
                 </span>
                 {remoteVideoActive && (
                   <span
-                    className={`absolute right-1 top-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${
-                      sharing ? 'bg-emerald-500/80 text-slate-950' : 'bg-slate-950/70 text-emerald-300'
-                    }`}
+                    className={`absolute right-1 top-1 rounded px-1.5 py-0.5 text-[10px] font-bold ${ sharing ? 'bg-emerald-500/80 text-slate-950' : 'bg-s slate-950/70 text-emerald-300' }`}
                   >
                     {sharing ? 'Sharing' : 'Live'}
                   </span>
@@ -880,18 +896,14 @@ export default function RoomPage() {
             <div className="flex gap-2 border-b border-slate-800 px-3 py-2">
               <button
                 onClick={toggleMic}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  micOn ? 'bg-slate-800 text-slate-200 hover:bg-slate-700' : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30'
-                }`}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ micOn ? 'bg-s slate-800 text-slate-200 hover:bg-s slate-700' : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30' }`}
               >
                 {micOn ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
                 {micOn ? 'Mute' : 'Unmute'}
               </button>
               <button
                 onClick={toggleCamera}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  camOn ? 'bg-slate-800 text-slate-200 hover:bg-slate-700' : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30'
-                }`}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ camOn ? 'bg-s slate-800 text-slate-200 hover:bg-s slate-700' : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30' }`}
               >
                 {camOn ? <Video className="h-3.5 w-3.5" /> : <VideoOff className="h-3.5 w-3.5" />}
                 {camOn ? 'Stop cam' : 'Start cam'}
@@ -899,11 +911,7 @@ export default function RoomPage() {
               <button
                 onClick={() => void toggleScreenShare()}
                 title={sharing ? 'Stop sharing screen' : 'Share your screen'}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
-                  sharing
-                    ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30'
-                    : 'bg-slate-800 text-slate-200 hover:bg-slate-700'
-                }`}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ sharing ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30' : 'bg-s slate-800 text-slate-200 hover:bg-s slate-700' }`}
               >
                 <Monitor className="h-3.5 w-3.5" /> {sharing ? 'Stop share' : 'Share'}
               </button>
@@ -915,9 +923,7 @@ export default function RoomPage() {
                 <button
                   key={tab}
                   onClick={() => setSideTab(tab)}
-                  className={`flex-1 border-b-2 px-3 py-2 text-xs font-medium transition ${
-                    sideTab === tab ? 'border-emerald-400 text-emerald-300' : 'border-transparent text-slate-500 hover:text-slate-300'
-                  }`}
+                  className={`flex-1 border-b-2 px-3 py-2 text-xs font-medium transition ${ sideTab === tab ? 'border-emerald-400 text-emerald-300' : 'border-transparent text-slate-500 hover:text-slate-300' }`}
                 >
                   {tab === 'chat' ? 'Chat' : tab === 'timer' ? 'Timer' : 'Notes'}
                 </button>
@@ -1002,7 +1008,7 @@ function RemoteVideoTile({
     <video ref={innerRef} autoPlay playsInline className="h-full w-full object-contain" />
   ) : (
     <div className="flex h-full flex-col items-center justify-center gap-1.5 text-slate-500">
-      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-700 text-sm font-bold text-slate-300">
+      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-s slate-700 text-sm font-bold text-slate-300">
         {safeInitial(label, '?')}
       </span>
       <span className="text-[10px]">{label} — waiting for video…</span>
@@ -1013,7 +1019,7 @@ function RemoteVideoTile({
 function AvatarPlaceholder({ label, role }: { label: string; role: string }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-1.5 text-slate-500">
-      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-700 text-sm font-bold text-slate-300">
+      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-s slate-700 text-sm font-bold text-slate-300">
         {safeInitial(label, role?.slice(0, 1) || '?')}
       </span>
       <span className="text-[10px]">{role}</span>
@@ -1028,115 +1034,4 @@ function ChatPanel({
   onSend,
 }: {
   messages: Message[];
-  input: string;
-  onInput: (v: string) => void;
-  onSend: () => void;
 }) {
-  const listRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [messages]);
-
-  return (
-    <div className="flex h-full flex-col">
-      <div ref={listRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
-        {messages.length === 0 && <p className="text-center text-xs text-slate-500">No messages yet — say hello 👋</p>}
-        {messages.map((msg) => {
-          const name = msg.senderName || 'User';
-          const time = fmtTime(msg.createdAt);
-          return (
-            <div key={msg.id} className="max-w-[85%] rounded-xl bg-slate-800/80 p-2.5 text-sm">
-              <p className="mb-0.5 text-xs font-semibold text-slate-400">
-                {safeInitial(name)} · {name}
-                {msg.senderRole ? <span className="font-normal text-slate-500"> ({msg.senderRole})</span> : null}
-              </p>
-              <p className="whitespace-pre-wrap break-words text-slate-100">{msg.text}</p>
-              {time ? <p className="mt-1 text-right text-[10px] text-slate-500">{time}</p> : null}
-            </div>
-          );
-        })}
-      </div>
-      <div className="border-t border-slate-800 p-3">
-        <div className="flex gap-2">
-          <input
-            value={input}
-            onChange={(e) => onInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                onSend();
-              }
-            }}
-            placeholder="Type a message…"
-            className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-400 focus:outline-none"
-          />
-          <button
-            onClick={onSend}
-            className="rounded-lg bg-emerald-500 px-3.5 py-2 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
-          >
-            Send
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function NotesPanel({
-  isInterviewer,
-  notes,
-  onNotesChange,
-  notesSaved,
-  rating,
-  onRatingChange,
-}: {
-  isInterviewer: boolean;
-  notes: string;
-  onNotesChange: (v: string) => void;
-  notesSaved: boolean;
-  rating: number;
-  onRatingChange: (v: number) => void;
-}) {
-  if (!isInterviewer) {
-    return (
-      <div className="flex h-full items-center justify-center p-6 text-center text-xs leading-relaxed text-slate-500">
-        Private notes and ratings are visible to the interviewer only.
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex h-full flex-col gap-3 p-4">
-      <div className="flex items-center justify-between">
-        <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">Private notes</p>
-        {notesSaved && <span className="text-[10px] font-medium text-emerald-400">Saved ✓</span>}
-      </div>
-      <textarea
-        value={notes}
-        onChange={(e) => onNotesChange(e.target.value)}
-        rows={8}
-        placeholder="Strengths, weaknesses, follow-ups… (never shown to the candidate)"
-        className="min-h-0 flex-1 resize-none rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm text-slate-100 placeholder:text-slate-600 focus:border-emerald-400 focus:outline-none"
-      />
-      <div>
-        <p className="mb-1.5 text-xs font-semibold text-slate-400">Candidate rating</p>
-        <div className="flex gap-1">
-          {[1, 2, 3, 4, 5].map((star) => (
-            <button
-              key={star}
-              onClick={() => onRatingChange(star === rating ? 0 : star)}
-              title={`Rate ${star}/5`}
-              className={`transition ${star <= rating ? 'text-amber-400' : 'text-slate-600 hover:text-amber-300'}`}
-            >
-              <Star className="h-5 w-5" fill={star <= rating ? 'currentColor' : 'none'} />
-            </button>
-          ))}
-          {rating > 0 && <span className="ml-2 self-center text-xs text-slate-400">{rating}/5</span>}
-        </div>
-      </div>
-      <p className="text-[10px] text-slate-500">Notes save automatically. Ratings are private to you.</p>
-    </div>
-  );
-}
