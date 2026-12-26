@@ -859,7 +859,7 @@ export default function RoomPage() {
           <aside className="flex min-h-0 flex-col bg-slate-900/40">
             {/* Video tiles */}
             <div className="grid grid-cols-2 gap-2 border-b border-slate-800 p-3">
-              <div className="relative aspect-video overflow-hidden rounded-xl bg-s slate-800/80 shadow-inner">
+              <div className="relative aspect-video overflow-hidden rounded-xl bg-slate-800/80 shadow-inner">
                 {camOn && streamRef.current ? (
                   <LocalVideoTile streamRef={streamRef} />
                 ) : (
@@ -873,7 +873,7 @@ export default function RoomPage() {
                 </span>
               </div>
 
-              <div className="relative aspect-video overflow-hidden rounded-xl bg-s slate-800/80 shadow-inner">
+              <div className="relative aspect-video overflow-hidden rounded-xl bg-slate-800/80 shadow-inner">
                 <RemoteVideoTile
                   videoRef={remoteVideoRef}
                   active={remoteVideoActive}
