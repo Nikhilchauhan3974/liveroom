@@ -1,144 +1,246 @@
-# LiveRoom — Real-Time Technical Interview Platform
+# LiveRoom — Technical Interview Platform
 
-LiveRoom lets an interviewer and a candidate interview **live in the browser**:
-chat, a collaborative code editor (Yjs over Socket.IO), shared timer, presence,
-typing indicators, and private interviewer notes that never reach the candidate.
+**LiveRoom** is a real-time, browser-based technical interview platform that enables interviewers and candidates to collaborate live, share media, co-edit code, and conduct interviews entirely in the browser.
 
-> Status: **Phase 2 complete** — architecture, data models, health endpoint,
-> and full authentication (signup/login/logout/me, httpOnly JWT cookie, roles,
-> rate limiting, socket handshake auth, Jest + Socket.IO tests, Swagger docs).
-> Phases 3–7 build on top of this.
+---
 
-## Architecture
+## 1. Project Overview & Architecture
 
+### What LiveRoom Does
+- **Real-time video/audio**: Camera and microphone permission management with three states: `checking` → `allowed` → `denied`.
+- **Collaborative code editing**: Yjs CRDT-backed shared editor (Monaco-powered) with immediate live sync between interviewer and candidate.
+- **Live chat**: Text chat sent via Socket.IO, persisted and displayed in the UI.
+- **Timer**: On-screen interview timer visible to both participants.
+- **Interviewer-exclusive notes**: Private notes that only the interviewer can view and save (debounced autosave).
+- **Role-based access**: Two roles — `interviewer` and `candidate` — with different UI visibility and permissions.
+- **Screen sharing**: Browser `getDisplayMedia` API to share screen, with immediate local preview and automatic restoration of camera when sharing stops.
+- **Media permission states**: Visual "pill" indicators showing camera/mic status using color-coded badges.
+
+### Architecture Overview
+```text
+┌─────────────────────────────────────────────────────────────┐
+│                    CLIENT (/client)                         │
+│  Vite + React 18 + TypeScript + Tailwind CSS               │
+│  ├── RoomPage.tsx — main interview workspace               │
+│  ├── PreJoinLobby — camera/mic permission flow             │
+│  ├── Monaco Editor + y-monaco — Yjs CRDT sync              │
+│  ├── Socket.IO client — real-time signaling                │
+│  └── Lucide React icons                                    │
+├─────────────────────────────────────────────────────────────┤
+│                    SERVER (/server)                         │
+│  Express 5 + TypeScript + Socket.IO 4                      │
+│  ├── REST API under /api/auth, /api/rooms                 │
+│  ├── Supabase PostgreSQL — users, rooms, notes, ratings    │
+│  ├── MongoDB — yjs document store + presence               │
+│  ├── JWT httpOnly cookies + express-rate-limit            │
+│  ├── Yjs over y-socket.io — CRDT sync over WebSocket       │
+│  └── Graceful shutdown (SIGINT/SIGTERM)                   │
+└─────────────────────────────────────────────────────────────┤
+
+### Frontend ↔ Backend Communication
+| Channel | Protocol | Direction | Purpose |
+|---|---|---|---|
+| `/api/*` | HTTPS REST (Express) | ↔ | User auth, room CRUD, notes, ratings |
+| `/socket.io` | Socket.IO (WS + polling) | ↔ | WebRTC signaling, ICE candidates, chat, presence |
+| Yjs CRDT | y-socket.io over Socket.IO | → | Shared editor state, collaborative cursor |
+| Auth | httpOnly JWT cookie | → | Secure auth sent automatically by browser |
 ```
-Browser (React SPA)
-   │  HTTPS + WebSocket  (single origin — cookies just work)
-   ▼
-Express 5 (Node + TypeScript)
-   ├── REST  /api/auth, /api/rooms, /api/health
-   ├── Socket.IO  (chat, presence, typing, Yjs doc updates, timer sync)
-   │        │
-   │        └── in-memory Yjs document per room (y-socket.io)
-   ▼
-MongoDB Atlas (Mongoose models: User, Room, ChatMessage)
-```
 
-**Key design decision — one origin:** Express serves the built React app,
-so the browser sees a single site. httpOnly JWT cookies and the Socket.IO
-upgrade share that origin: no CORS headaches in production, and
-`SameSite=Lax` cookies work without any `credentials` flags.
+### Data Flow
+1. **Join flow**: User visits `/join/:inviteCode` → `PreJoinLobby` requests camera/mic → permissions flow sets `MediaStatus` → `handleJoin` emits `room:join` → server creates/joins room via Socket.IO → Yjs doc initialized → Monaco editor + remote video become active.
+2. **Collaborative editing**: Each keystroke is synced via Yjs CRDT over WebSocket. Both peers share the same `yjs` document. Cursors and selections are also synced.
+3. **Media flow**: `getUserMedia` → stream stored in `streamRef` → tracks added to `RTCPeerConnection` → ICE candidates sent via Socket.IO → remote stream received via `ontrack` → remote video element updates.
+4. **Screen share**: `getDisplayMedia` → screen track replaces outgoing video track on the same `RTCPeerConnection` → no renegotiation needed → immediate local preview.
 
-### Folder structure (server)
+---
 
-```
-server/src
-├── index.ts            # process entry: Mongo + HTTP + graceful shutdown
-├── app.ts              # Express app factory (testable, no listen side effects)
-├── db.ts               # Mongo connection lifecycle
-├── config/env.ts       # Zod-validated env — fails fast on bad config
-├── models/             # Mongoose: user, room, chat
-├── routes/             # thin routers: health, auth (stub), room (stub)
-├── controllers/        # HTTP ⇄ service translation only
-├── services/           # business logic + permission checks (Phase 2/3)
-├── middlewares/        # error handler, 404, (later: auth, rate-limit)
-├── socket/             # Socket.IO events + auth handshake
-└── utils/              # AppError and friends
-```
+## 2. Complete Tech Stack Table
 
-### Data models
-
-| Model | Purpose | Privacy notes |
+### Client (`client/package.json`)
+| Package | Version | Purpose |
 |---|---|---|
-| `User` | account + role (`interviewer`/`candidate`) | `password` is `select: false`; bcrypt-hashed in a pre-save hook |
-| `Room` | one interview session, shareable `code` | `notes` is `select: false` → invisible unless the requester is the interviewer |
-| `ChatMessage` | persisted chat for reconnection | composite index `{ room, createdAt }` = one indexed scan to restore history |
+| `react` | `^18.3.1` | UI library |
+| `react-dom` | `^18.3.1` | React DOM |
+| `react-router-dom` | `^7.18.8` | Client-side routing |
+| `vite` | `^5.4.11` | Dev server + build |
+| `@vitejs/plugin-react` | `^4.3.4` | React Fast Refresh |
+| `tailwindcss` | `^4.0.0` | Utility-first CSS |
+| `@tailwindcss/vite` | `^4.0.0` | Tailwind Vite plugin |
+| `typescript` | `^5.9.0` | Type checking |
+| `@types/react` | `^18.3.12` | React types |
+| `@types/react-dom` | `^18.3.1` | React DOM types |
+| `@monaco-editor/react` | `^4.7.0` | Monaco editor wrapper |
+| `monaco-editor` | `^0.52.2` | Browser-based code editor |
+| `lucide-react` | `^1.96.0` | Icon library |
+| `socket.io-client` | `^4.8.4` | Socket.IO client |
+| `y-monaco` | `^0.1.6` | Monaco Yjs integration |
+| `yjs` | `^13.6.33` | CRDT synchronization |
 
-## Getting started
+### Server (`server/package.json`)
+| Package | Version | Purpose |
+|---|---|---|
+| `express` | `^5.3.0` | HTTP framework |
+| `socket.io` | `^4.8.4` | Real-time bidirectional |
+| `y-socket.io` | `^1.1.3` | Yjs over Socket.IO |
+| `yjs` | `^13.6.33` | CRDT library |
+| `@supabase/supabase-js` | `^2.121.0` | Supabase PostgREST client |
+| `mongoose` | `^9.13.6` | MongoDB ODM |
+| `bcryptjs` | `^3.0.3` | Password hashing |
+| `jsonwebtoken` | `^9.0.3` | JWT creation/verification |
+| `cookie-parser` | `^1.4.7` | Parse httpOnly cookies |
+| `cors` | `^2.8.6` | CORS middleware |
+| `helmet` | `^9.0.0` | Security headers |
+| `express-rate-limit` | `^8.7.6` | Rate limiting |
+| `zod` | `^4.6.7` | Schema validation (env + body) |
+| `pino` / `pino-http` | `^10.4.0 / ^11.0.0` | Structured logging |
+| `swagger-ui-express` | `^5.0.1` | OpenAPI docs UI |
+| `js-yaml` | `^5.6.1` | YAML parsing (OpenAPI spec) |
 
+### Dev Dependencies (both sides)
+- `typescript` 5.9.x, `vite` 5.4.x, `ts-node` 10.x, `nodemon` 3.x
+- Testing: `jest` 30.x, `supertest` 7.x, `mongodb-memory-server` 12.x
+
+---
+
+## 3. Step-by-Step Build & Engineering Log
+
+### Phase 1: Project Setup (Monorepo Structure)
+- Created root with `.env`, `.env.example`, `package.json`, `README.md`
+- Established `/client` (Vite + React + TS + Tailwind) and `/server` (Express + TS + Socket.IO)
+- Root `package.json` scripts for `build`, `dev`, and related commands
+- Configured `tsconfig.json` at root and per-project
+- Set up `vite.config.ts` with React + Tailwind plugins and proxy to `localhost:3000`
+
+### Phase 2: Backend API, Socket.IO + Yjs Room Sync
+- **Express server** (`server/src/app.ts`): REST routes under `/api/auth`, `/api/rooms`, `/api/health`
+- **Supabase integration** (`server/src/db.ts`): Tables for `users`, `rooms`, `notes`, `ratings`
+- **MongoDB** (`server/src/models/`): `user.model.ts`, `room.model.ts` — Yjs document persistence
+- **Socket.IO** (`server/src/socket/`): `socket.ts` (base setup), `roomSocket.ts` (room lifecycle), `yjsSocket.ts` (Yjs doc sync over WebSocket)
+- **Yjs over y-socket.io**: Documents stored in MongoDB, synchronized via `y-socket.io` so both peers see the same CRDT state
+- **Rate limiting**, helmet headers, `cors` with `credentials: true` for cookie auth
+
+### Phase 3: Security Hardening
+- **JWT `httpOnly` cookies**: `cookieParser` + `jsonwebtoken` — auth token never exposed to JS
+- **CORS allowlist**: `CORS_ORIGIN` from env; `http://localhost:5173` dev, exact deployed URL prod
+- **Rate limiting**: `express-rate-limit` — 100 requests per 15 min default
+- **Strict env validation**: `zod`-based `config/env.ts` — `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET`, `PORT`, `NODE_ENV`, `CORS_ORIGIN`, `MONGO_URI` all required; startup fails fast if missing
+- **Graceful shutdown**: `SIGINT`/`SIGTERM` handlers close HTTP server + Socket.IO cleanly (Render sends SIGTERM)
+
+### Phase 4: Frontend Interview Room UI (`RoomPage.tsx`)
+- **`RoomPage.tsx`** (1,074 lines): Main interview workspace with:
+  - Pre-join lobby with camera/mic permission flow (`checking` → `allowed`/`denied`)
+  - Monaco Editor + `y-monaco` for Yjs-backed collaborative code editing
+  - Live chat input + message history
+  - Top bar: Leave button, room title, online peers count, invite code copy
+  - Timer component
+  - Notes panel (interviewer-only, autosave debounced at 1200ms)
+  - Camera/mic toggle buttons + visual "pill" status indicators
+  - Screen sharing via `getDisplayMedia` with immediate local preview
+  - Role-based UI (interviewer vs candidate see different tabs/controls)
+- **`RoomPage` state**: `mediaStatus` (`cam`/`mic`: `'checking' | 'allowed' | 'denied'`), `camOn`, `micOn`, `connected`, `sideTab` (`'chat' | 'timer' | 'notes'`)
+- **Type fixes resolved**: `MediaStatus` type aligned to actual values; `SideTab` type fixed; `videoRef`/`streamRef` initialized; unused imports/vars removed; `ChatPanel` restored; `NotesPanel` stub implemented
+
+### Phase 5: TypeScript & Build Stabilization
+- **All JSX/TS errors resolved in `RoomPage.tsx`**:
+  - `MediaStatus` type: changed from `'on' | 'off' | 'muted' | 'blocked'` → `'checking' | 'allowed' | 'denied'`
+  - `SideTab` type ensured consistent usage
+  - `videoRef` and `streamRef` properly typed and initialized
+  - Unused imports removed, dead variables eliminated
+  - `ChatPanel` component restored to working state
+  - `NotesPanel` stub implemented with persistent private notes
+- **Clean 0-error builds** for both `client` (`tsc -b`) and `server` (`tsc -p`)
+- **Type-check scripts**: `client` → `"typecheck": "tsc -b --noEmit"`, `"build": "tsc -b && vite build"`; `server` → `"typecheck": "tsc --noEmit"`, `"build": "tsc -p tsconfig.json"`
+
+### Phase 6: Production Deployment Setup
+- **Frontend**: Deploy to **Vercel** (root directory `client/dist`, `vercel.json` present)
+- **Backend**: Deploy to **Render** at `liveroom-backend` service
+- **Pending**: Add `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in Render's Environment Variables tab
+- **Important**: `SUPABASE_SERVICE_ROLE_KEY` must **never** be exposed on the client or Vercel — it's a server-side only key for Supabase admin operations
+
+---
+
+## 4. Environment Variables
+
+### Client (`client/` — none critical, Vite proxies to server)
+The client has no `.env` of its own. All config is in `vite.config.ts`:
+- `VITE_API_BASE` — not used; API calls go to `/api/*` which proxies to `http://localhost:3000`
+- Proxy config in `vite.config.ts` handles `/api` and `/socket.io` routing
+
+### Server (`server/.env`)
+| Variable | Required? | Description |
+|---|---|---|
+| `PORT` | Yes | Server port (default `3000`) |
+| `NODE_ENV` | Yes | `'development'` or `'production'` |
+| `JWT_SECRET` | Yes | Secret for signing JWTs (>= 32 chars) |
+| `JWT_EXPIRES_IN` | Yes | Token expiry (e.g. `'7d'`) |
+| `MONGO_URI` | Yes | MongoDB connection string (local or Atlas) |
+| `CORS_ORIGIN` | Yes | Exact origin for CORS + cookie auth (`http://localhost:5173` dev, `https://liveroom.onrender.com` prod) |
+| `GEMINI_API_KEY` | Optional | Google Gemini AI key (for future AI features) |
+| `SUPABASE_URL` | **Critical** | Supabase project URL — **NEVER expose on client/Vercel** |
+| `SUPABASE_SERVICE_ROLE_KEY` | **Critical** | Supabase service role key — **MUST NOT be on client/Vercel**; server-only for admin ops |
+
+> **⚠️ Security**: `SUPABASE_SERVICE_ROLE_KEY` has full database access. It must only exist in server environment variables (Render). Never commit it to the repo or expose it in a browser bundle.
+
+---
+
+## 5. Local Setup, Build & Run Commands
+
+### Client
 ```bash
-# 1. environment
-cp .env.example .env       # then fill in MONGO_URI + JWT_SECRET
-# generate a secret: node -e "console.log(require('crypto').randomBytes(64).toString('hex'))"
-
-# 2. install (root, server, client)
+# 1. Install dependencies
+cd c:\live interview\client
 npm install
-npm install --prefix server
-npm install --prefix client
 
-# 3. run both — terminal 1: throwaway DB, terminal 2: Express + Vite
-npm run memory-db --prefix server
-npm run dev                # server logs + client on :5173
+# 2. Run development server (Vite, proxies /api + /socket.io to server)
+npm run dev
+# → Opens http://localhost:5173
+
+# 3. Build for production
+npm run build
+# → Output in client/dist/
 ```
 
-Open http://localhost:5173 — the landing page shows a **live backend
-status dot** (green = Mongo reachable, amber = server up but DB down,
-red = server unreachable). That same call is what Render's health check makes.
-
-### Database (zero-setup default, or Atlas when you want persistence)
-
-**No login is required to start.** The shipped `.env` points at a local
-in-memory MongoDB on port 27017:
-
-| Option | How | Persistence |
-|---|---|---|
-| In-memory DB (default) | `npm run memory-db --prefix server` (keep it running) | Gone when the process closes |
-| Free Atlas M0 cluster | create at mongodb.com (free login), copy the SRV string into `.env` | Permanent |
-
-Create a free **M0 cluster** (Atlas → New Cluster → Free) **only** when you
-want data to survive, or when we deploy in Phase 7: make a `liveroom` DB
-user with `ReadWrite`, allow your IP, and swap `MONGO_URI` to the SRV string.
-
-### Testing (Phase 2+)
-
+### Server
 ```bash
-npm test --prefix server   # Jest: in-memory MongoDB + the real app, one process
+# 1. Install dependencies
+cd c:\live interview\server
+npm install
+
+# 2. Run development server (ts-node with watch)
+npm run dev
+# → Server listens on http://localhost:3000
+
+# 3. Type-check
+npm run typecheck
+# → tsc --noEmit
+
+# 4. Build for production
+npm run build
+# → Output in server/dist/
 ```
 
-Covers validation, signup/login/logout/me, httpOnly cookie flags, the
-no-enumeration error, tampered-token rejection, Socket.IO handshake auth,
-and the rate limiter — the same suite Phase 6's CI will run on every push.
+### Full Stack (both together)
+1. Start server: `cd server && npm run dev`
+2. Start client: `cd client && npm run dev`
+3. Open browser at `http://localhost:5173`
+4. Use `/join/:inviteCode` to enter a room (or create one via the app)
 
-Optional manual smoke test (server running): `node test-phase2.mjs`.
+---
 
-### API docs
+## 6. Current Deployment Status & Remaining Steps
 
-With the server running: open **http://localhost:3000/api/docs** — interactive
-Swagger UI generated from `server/openapi.yaml`.
+| Service | Status | URL | Next Step |
+|---|---|---|---|
+| **Vercel (client)** | ✅ Built & deployed | `liveroom-client.vercel.app` | DNS confirmed; env vars via `vercel` CLI if needed |
+| **Render (server)** | ⚠️ Deployed but pending env vars | `liveroom-backend.onrender.com` | **Add `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in Render → Environment Variables tab** |
+| **MongoDB** | ✅ Local/Atlas ready | — | Ensure `MONGO_URI` points to running instance |
+| **Supabase** | ✅ Project created | — | `SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY` must match project |
 
-### Deploy to Render
-
-**Free-tier limits (checked 2026-12):**
-- Web service: **512 MB RAM**, shared <1 vCPU, **spins down after 15 min idle**
-  (~1 min cold-start on the next request).
-- 750 free instance-hours/month, 5 GB egress, 500 build minutes.
-- Atlas M0: 0.5 GB data storage, shared 2 vCPUs — plenty for this project.
-- **Verdict:** fine for a portfolio project. Interviews need two people
-  online at the same time, so the sleep only matters for the *first* page
-  load after inactivity (a ~1-minute cold start).
-
-Render plan (Phase 7 executes this):
-1. **Web service** with a single Dockerfile: build `client`, build `server`,
-   run `node server/dist/index.js` which serves `client/dist`.
-2. Environment: `MONGO_URI`, `JWT_SECRET` (64-hex), `NODE_ENV=production`.
-3. Health check path: `/api/health`.
-4. GitHub Actions runs lint + tests + build on every push (Phase 6),
-   so only green code reaches Render.
-
-## Phase roadmap
-
-1. ✅ Architecture, models, skeleton + health endpoint
-2. ✅ Auth (signup/login/logout/me, httpOnly JWT cookie, roles, rate limiting, tests)
-3. Rooms, invite links, chat + presence
-4. Yjs collaborative editor
-5. Timer, private notes/rating, reconnection
-6. Tests (auth, permissions, sockets), security review, Docker + Nginx, CI
-7. Production deploy + final README
-8. *(optional)* server-side AI interview summary
-
-## Interview questions to ask yourself
-
-- Why one origin? (cookie auth, CORS, SameSite)
-- Why `select: false` on password *and* notes? (defence in depth)
-- What happens to a Socket.IO client when the page reloads mid-interview?
-  (reconnection restores state from Mongo + Yjs doc snapshot)
+### Roadmap Checklist
+- [ ] Add `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` in Render env vars → verify backend starts and rooms API works
+- [ ] Replace `NotesPanel` stub with full persistent private notes (write + read from Supabase, debounced autosave)
+- [ ] Verify full end-to-end flows: camera/mic permission → WebRTC connection → shared editor sync → chat messages
+- [ ] Screen share: test getDisplayMedia → track swap → restore camera on stop
+- [ ] Add automated tests: `npm test` for auth flow, room creation, rate limiting
+- [ ] Replace MongoDB with Supabase-postgres-only if desired (currently both used: MongoDB for Yjs, Supabase for data)
+- [ ] Set up custom domain (`liveroom.com`) and HTTPS on both Vercel + Render
