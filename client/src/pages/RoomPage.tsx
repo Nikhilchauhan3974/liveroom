@@ -8,9 +8,7 @@ import {
   Mic,
   MicOff,
   Monitor,
-  Radio,
-  Star,
-  Video,
+  Radio,  Video,
   VideoOff,
 } from 'lucide-react';
 import { roomsApi, ApiError, type Message, type Room, type TimerState } from '../lib/api';
@@ -51,6 +49,9 @@ const safeInitial = (val: unknown, fallback = '?'): string => {
   return (s || fallback).slice(0, 1).toUpperCase();
 };
 
+type MediaStatus = 'checking' | 'allowed' | 'denied';
+type SideTab = 'chat' | 'timer' | 'notes';
+
 const MEDIA_PILL: Record<MediaStatus, string> = {
   checking: 'border-slate-600/50 bg-slate-600/10 text-slate-300',
   allowed: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300',
@@ -63,11 +64,6 @@ const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }],
 };
 
-const fmtTime = (iso?: string | null): string => {
-  if (!iso) return '';
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-};
 
 /* ──────────────────────────────────────────────────────────────────────────────
    Stage A — Pre-Join Lobby
@@ -168,11 +164,12 @@ function PreJoinLobby({ room, userName, isInterviewer, mediaStatus, streamRef, r
 ──────────────────────────────────────────────────────────────────────────────── */
 
 export default function RoomPage() {
-  const { user, token } = useAuth();
+  const { user } = useAuth();
   const { roomId = '' } = useParams<{ roomId: string }>();
   const navigate = useNavigate();
 
   /* ── Refs ────────────────────────────────────────────────────────────────── */
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const notesTimer = useRef<number | undefined>(undefined);
 
@@ -215,7 +212,7 @@ export default function RoomPage() {
   // WebRTC UI state.
   const [sharing, setSharing] = useState(false);
   const [remoteVideoActive, setRemoteVideoActive] = useState(false);
-  const [mySocketId, setMySocketId] = useState('');
+  const [, setMySocketId] = useState('');
 
   /* ── Derived ─────────────────────────────────────────────────────────────── */
   const isInterviewer = useMemo(() => {
@@ -623,7 +620,7 @@ export default function RoomPage() {
           const pc2 = pcRef.current;
           const sender2 = videoSenderRef.current ?? pc2?.getSenders().find((s) => s.track?.kind === 'video');
           if (pc2 && sender2) sender2.replaceTrack(camTrack).catch(() => {});
-          if (videoRef.current) videoRef.current.srcObject = streamRef.local;
+          if (videoRef.current) videoRef.current.srcObject = streamRef.current;
 
           // Emit screen state off to remote peer
           localSocket.emit('webrtc:screen-state', { roomId, sharing: false });
@@ -867,7 +864,7 @@ export default function RoomPage() {
                     label={user.name || user.email}
                     role={isInterviewer ? 'Interviewer' : 'Candidate'}
                   />
-                )
+                )}
                 <span className="absolute bottom-1 left-1 rounded bg-slate-950/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-300">
                   You {isInterviewer ? '· Interviewer' : '· Candidate'}
                 </span>
@@ -896,14 +893,14 @@ export default function RoomPage() {
             <div className="flex gap-2 border-b border-slate-800 px-3 py-2">
               <button
                 onClick={toggleMic}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ micOn ? 'bg-s slate-800 text-slate-200 hover:bg-s slate-700' : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30' }`}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ micOn ? 'bg-s slate-800 text-slate-200 hover:bg-slate-700' : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30' }`}
               >
                 {micOn ? <Mic className="h-3.5 w-3.5" /> : <MicOff className="h-3.5 w-3.5" />}
                 {micOn ? 'Mute' : 'Unmute'}
               </button>
               <button
                 onClick={toggleCamera}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ camOn ? 'bg-s slate-800 text-slate-200 hover:bg-s slate-700' : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30' }`}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ camOn ? 'bg-s slate-800 text-slate-200 hover:bg-slate-700' : 'bg-rose-500/20 text-rose-300 hover:bg-rose-500/30' }`}
               >
                 {camOn ? <Video className="h-3.5 w-3.5" /> : <VideoOff className="h-3.5 w-3.5" />}
                 {camOn ? 'Stop cam' : 'Start cam'}
@@ -911,7 +908,7 @@ export default function RoomPage() {
               <button
                 onClick={() => void toggleScreenShare()}
                 title={sharing ? 'Stop sharing screen' : 'Share your screen'}
-                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ sharing ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30' : 'bg-s slate-800 text-slate-200 hover:bg-s slate-700' }`}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition ${ sharing ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30' : 'bg-s slate-800 text-slate-200 hover:bg-slate-700' }`}
               >
                 <Monitor className="h-3.5 w-3.5" /> {sharing ? 'Stop share' : 'Share'}
               </button>
@@ -1008,7 +1005,7 @@ function RemoteVideoTile({
     <video ref={innerRef} autoPlay playsInline className="h-full w-full object-contain" />
   ) : (
     <div className="flex h-full flex-col items-center justify-center gap-1.5 text-slate-500">
-      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-s slate-700 text-sm font-bold text-slate-300">
+      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-700 text-sm font-bold text-slate-300">
         {safeInitial(label, '?')}
       </span>
       <span className="text-[10px]">{label} — waiting for video…</span>
@@ -1019,7 +1016,7 @@ function RemoteVideoTile({
 function AvatarPlaceholder({ label, role }: { label: string; role: string }) {
   return (
     <div className="flex h-full flex-col items-center justify-center gap-1.5 text-slate-500">
-      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-s slate-700 text-sm font-bold text-slate-300">
+      <span className="flex h-10 w-10 items-center justify-center rounded-full bg-slate-700 text-sm font-bold text-slate-300">
         {safeInitial(label, role?.slice(0, 1) || '?')}
       </span>
       <span className="text-[10px]">{role}</span>
@@ -1034,4 +1031,39 @@ function ChatPanel({
   onSend,
 }: {
   messages: Message[];
+  input: string;
+  onInput: (val: string) => void;
+  onSend: () => void;
 }) {
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex-1 space-y-2 overflow-y-auto p-3">
+        {(messages || []).length === 0 ? (
+          <p className="text-center text-xs text-slate-500">No messages yet.</p>
+        ) : (
+          (messages || []).map((m, i) => (
+            <div key={(m as any).id || i} className="rounded-lg bg-slate-800/70 px-2.5 py-1.5 text-xs text-slate-200">
+              <div className="mb-0.5 flex items-center justify-between text-[10px] text-slate-400">
+                <span className="font-semibold text-emerald-300">{(m as any).senderName || (m as any).sender || 'User'}</span>
+              </div>
+              <p className="whitespace-pre-wrap break-words">{(m as any).text || (m as any).content || ''}</p>
+            </div>
+          ))
+        )}
+      </div>
+      <form onSubmit={(e) => { e.preventDefault(); onSend(); }} className="flex gap-2 border-t border-slate-800 p-2">
+        <input
+          value={input}
+          onChange={(e) => onInput(e.target.value)}
+          placeholder="Type a message..."
+          className="min-w-0 flex-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100 outline-none ring-1 ring-slate-700 focus:ring-emerald-500"
+        />
+        <button type="submit" className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400">
+          Send
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function NotesPanel(_props: any) { return <div className='flex flex-1 items-center justify-center p-4 text-xs text-slate-400'>Notes panel</div>; }
